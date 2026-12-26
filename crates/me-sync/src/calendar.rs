@@ -27,6 +27,8 @@ pub enum Actor {
     User,
     /// AI 工具发起（v0.3 尚未接入 `ai_tools`，先把形态定下来）。
     Ai { conversation: i64 },
+    /// 邮件助理的提议经用户确认后创建（没有对话上下文，但来源仍是 AI）。
+    Assistant,
     /// 提醒循环、迁移、批量导入。
     System,
 }
@@ -35,7 +37,7 @@ impl Actor {
     /// 事件来源。`Ics` 由导入流程显式传入，不走 `Actor`。
     fn source(self) -> CalendarSource {
         match self {
-            Actor::Ai { .. } => CalendarSource::Ai,
+            Actor::Ai { .. } | Actor::Assistant => CalendarSource::Ai,
             // 系统侧当前只用于提醒扫描，不写事件；保守记为本地。
             Actor::User | Actor::System => CalendarSource::Local,
         }

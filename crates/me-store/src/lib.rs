@@ -20,6 +20,7 @@ mod db;
 mod drafts;
 mod folders;
 mod knowledge;
+mod mail_assistant;
 mod messages;
 mod migrations;
 mod pending;

@@ -80,6 +80,59 @@ pub fn show(
 
         ui.add_space(8.0);
         egui::Frame::group(ui.style()).show(ui, |ui| {
+            ui.label(RichText::new("邮件助理").strong());
+            let mut on = state.ai_mail_assistant;
+            if ui
+                .checkbox(&mut on, "开启邮件助理（AI 阅读新邮件并提议待办）")
+                .changed()
+            {
+                state.ai_mail_assistant = on;
+                commands.push(Command::SetAiMailAssistant { enabled: on });
+            }
+            ui.label(
+                RichText::new(
+                    "默认开启。开启后，新到收件箱的邮件会发给你配置的模型，判断有没有值得办的事\
+                     （例如会议邀请 → 添加日程）。AI 只提出建议，必须你在弹窗里点「添加到日程」\
+                     才会写入日历。每封新邮件会产生一次模型调用费用；关闭后不再分析新邮件。",
+                )
+                .small()
+                .color(Color32::GRAY),
+            );
+            if on {
+                let active = state
+                    .ai
+                    .active_model
+                    .as_deref()
+                    .and_then(|id| state.ai.model_by_id(id))
+                    .or_else(|| state.ai.models.first());
+                let acked = match active.map(|model| model.kind) {
+                    Some(me_core::ai::AiProviderKind::Anthropic) => state.ai.privacy_ack_anthropic,
+                    Some(me_core::ai::AiProviderKind::OpenAiCompatible) => {
+                        state.ai.privacy_ack_openai
+                    }
+                    None => false,
+                };
+                if state.ai.models.is_empty() {
+                    ui.label(
+                        RichText::new("还没有配置模型：请先在上方「AI 服务」里添加模型并确认隐私说明。")
+                            .small()
+                            .color(Color32::from_rgb(220, 130, 130)),
+                    );
+                } else if !acked {
+                    ui.label(
+                        RichText::new(
+                            "当前模型所属协议还没有确认隐私说明：请先在上方「AI 服务」里确认，\
+                             否则新邮件不会被分析。",
+                        )
+                        .small()
+                        .color(Color32::from_rgb(220, 130, 130)),
+                    );
+                }
+            }
+        });
+
+        ui.add_space(8.0);
+        egui::Frame::group(ui.style()).show(ui, |ui| {
             ui.label(RichText::new("外观").strong());
             ui.horizontal(|ui| {
                 let mut theme = state.theme;

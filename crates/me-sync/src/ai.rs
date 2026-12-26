@@ -228,7 +228,7 @@ impl Default for AiState {
 }
 
 impl AiState {
-    fn privacy_ack(&self, provider: AiProviderKind) -> bool {
+    pub(crate) fn privacy_ack(&self, provider: AiProviderKind) -> bool {
         match provider {
             AiProviderKind::Anthropic => self.privacy_ack_anthropic,
             AiProviderKind::OpenAiCompatible => self.privacy_ack_openai,

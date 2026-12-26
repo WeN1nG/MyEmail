@@ -3735,6 +3735,53 @@ pub trait AiRepo {
     /// （`ai_messages.tool_trace`），所以这里不新建表、不改 schema——\
     /// 跨轮记忆的第一版直接复用既有事实，避免为「统计」再维护一份真相。
     fn recent_tool_traces(&self, limit: u32) -> Result<Vec<AiToolTrace>, CoreError>;
+
+    // ---- 邮件助理 ----
+
+    /// 这封邮件是否已经分析过（无论结果是 `none` / `proposed` / `failed`）。
+    ///
+    /// 先查再分析，保证同一封邮件最多产生一次模型调用。
+    fn is_mail_scanned(&self, message: MessageId) -> Result<bool, CoreError>;
+    /// 记下一次邮件分析结果（`outcome`：`none` / `proposed` / `failed`）。
+    fn record_mail_scan(
+        &self,
+        message: MessageId,
+        outcome: &str,
+        model_id: &str,
+        scanned_at: i64,
+    ) -> Result<(), CoreError>;
+    /// 写入一条待确认提议。`(message_id, kind)` 已存在时不覆盖，返回 `false`。
+    fn insert_mail_proposal(
+        &self,
+        proposal: &crate::mail_assistant::NewMailProposal,
+    ) -> Result<bool, CoreError>;
+    /// 按 id 取一条提议（任意状态）。
+    fn get_mail_proposal(
+        &self,
+        id: crate::mail_assistant::MailProposalId,
+    ) -> Result<Option<crate::mail_assistant::MailProposal>, CoreError>;
+    /// 待确认的提议，按 id 倒序（最新在前），单次 `LIMIT ≤ 50`。
+    fn list_pending_mail_proposals(
+        &self,
+        limit: u32,
+    ) -> Result<Vec<crate::mail_assistant::MailProposal>, CoreError>;
+    /// 把一条**待确认**提议改成终态；返回是否真的改到了（幂等）。
+    fn resolve_mail_proposal(
+        &self,
+        id: crate::mail_assistant::MailProposalId,
+        status: crate::mail_assistant::MailProposalStatus,
+        decided_at: i64,
+    ) -> Result<bool, CoreError>;
+    /// 候选邮件：收件箱、正文已缓存、日期在 `[min_date, max_date]` 内且尚未分析过。
+    ///
+    /// 供开启邮件助理时补扫最近窗口（开启前 1 小时宽限内收到的邮件），
+    /// 这样刚收到就打开开关也能触发确认弹窗，不必再点开那封邮件。
+    fn list_mail_assistant_candidates(
+        &self,
+        min_date: i64,
+        max_date: i64,
+        limit: u32,
+    ) -> Result<Vec<MessageId>, CoreError>;
 }
 
 /// 一条「反复踩到的坑」：同一个工具、同一类失败，出现过不止一次。

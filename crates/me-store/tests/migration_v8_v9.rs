@@ -46,7 +46,9 @@ fn create_v8_db(dir: &Path) -> Connection {
 
     // 顺序：先删子表（外键），再删父表，最后删虚拟表。
     conn.execute_batch(
-        "DROP TABLE IF EXISTS kb_doc_entities;
+        "DROP TABLE IF EXISTS ai_mail_proposals;
+         DROP TABLE IF EXISTS ai_mail_scans;
+         DROP TABLE IF EXISTS kb_doc_entities;
          DROP TABLE IF EXISTS kb_chunks;
          DROP TABLE IF EXISTS kb_chunks_fts;
          DROP TABLE IF EXISTS kb_documents;
@@ -110,7 +112,7 @@ fn v8_db_upgrades_to_v9_with_four_objects() {
         me_core::SCHEMA_VERSION,
         "升级后版本号应等于 SCHEMA_VERSION"
     );
-    assert_eq!(me_core::SCHEMA_VERSION, 9);
+    assert_eq!(me_core::SCHEMA_VERSION, 10);
 
     let conn = Connection::open(dir.path().join("myemail.db")).expect("open");
     for name in V9_OBJECTS {
@@ -150,10 +152,13 @@ fn v8_db_upgrades_to_v9_with_four_objects() {
 }
 
 #[test]
-fn fresh_db_is_created_at_v9() {
+fn fresh_db_is_created_at_current_version() {
     let dir = tempfile::tempdir().expect("tempdir");
     let store = Store::open(dir.path()).expect("open fresh");
-    assert_eq!(store.writable().schema_version().unwrap(), 9);
+    assert_eq!(
+        store.writable().schema_version().unwrap(),
+        me_core::SCHEMA_VERSION
+    );
     let conn = Connection::open(dir.path().join("myemail.db")).expect("open");
     for name in V9_OBJECTS {
         assert!(exists(&conn, name), "新库里应当有 {name}");

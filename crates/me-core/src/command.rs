@@ -343,6 +343,19 @@ pub enum Command {
     SetDailyBriefingPrompt {
         prompt: String,
     },
+    /// 邮件助理开关。开启时后端记下 `ai_mail_assistant_since = now`，
+    /// 只分析这之后收到的收件箱邮件；关闭立即停止新邮件的分析。
+    SetAiMailAssistant {
+        enabled: bool,
+    },
+    /// 用户确认 AI 的邮件提议（例如「添加日程」）：由后端代为写入并关闭提议。
+    AcceptMailProposal {
+        id: crate::mail_assistant::MailProposalId,
+    },
+    /// 用户忽略一条邮件提议：标记关闭，之后不再弹出。
+    DismissMailProposal {
+        id: crate::mail_assistant::MailProposalId,
+    },
     /// 单个通知类别的开关。
     ///
     /// 只写 `meta.notify_<kind>`，不发事件：设置页提交时乐观更新，
@@ -597,6 +610,8 @@ pub enum Event {
         /// 空串而不是 `Option`：设置页要拿它做输入框初值，`String` 少一层解包；
         /// 「是否自定义」用 `is_empty()` 判断即可。
         daily_briefing_prompt: String,
+        /// 邮件助理（新邮件 → AI 分析 → 待确认提议）是否开启；默认开启。
+        ai_mail_assistant: bool,
         /// 各类系统通知的开关（v0.5）。缺失的类别按**开**处理。
         notification_prefs: crate::notify::NotificationPrefs,
         /// 知识库设置快照（容量、LLM 确认、嵌入模型、转换器）。
@@ -972,6 +987,22 @@ pub enum Event {
     },
     /// 实体注册表变化（记忆写入 / 删除 / 清空）。
     AiEntitiesChanged,
+
+    // ---- 邮件助理 ----
+    /// 邮箱助理的待确认提议有变化（新增 / 列表需重读）。
+    ///
+    /// 事件不携带提议正文：真相在数据库，界面用只读接口取待确认列表。
+    MailProposalsChanged,
+    /// 一条提议被用户确认或忽略（或确认时发现日程已存在）。
+    ///
+    /// 界面据此给出准确提示（「已添加到日程」/「日历里已有相同日程」），
+    /// 同时触发重读待确认列表。
+    MailProposalResolved {
+        id: crate::mail_assistant::MailProposalId,
+        accepted: bool,
+        title: String,
+        already_exists: bool,
+    },
     /// 流式增量。**进度事件**：通道满时丢弃，UI 用 `seq` 检测缺口，
     /// 终止事件后强制从数据库重载全文，因此丢一条不会丢字。
     AiStreamDelta {
@@ -1343,6 +1374,7 @@ mod tests {
             music_dir: Some(PathBuf::from("C:/music")),
             music_order: MusicOrder::Shuffle,
             daily_briefing_prompt: String::new(),
+            ai_mail_assistant: false,
             notification_prefs: crate::notify::NotificationPrefs::default(),
             knowledge: crate::knowledge::KnowledgeSettings::default(),
         };

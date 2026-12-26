@@ -487,6 +487,38 @@ CREATE TABLE IF NOT EXISTS kb_doc_entities (
 CREATE INDEX IF NOT EXISTS ix_kb_doc_entities_entity ON kb_doc_entities(entity_id);
 "#;
 
+/// v10 DDL（v0.5 邮件助理）。**纯建表**：不 ALTER、不加列、不动既有索引，
+/// 老库升级只是多出两张空表，回滚就是删表。
+pub(crate) const SCHEMA_V10_DDL: &str = r#"
+-- 邮件助理已分析过的邮件：每封只分析一次（含「没有建议」与「分析失败」）
+CREATE TABLE IF NOT EXISTS ai_mail_scans (
+    message_id  INTEGER PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
+    -- none = 没有值得提议的事；proposed = 写了建议；failed = 模型/解析失败
+    outcome     TEXT NOT NULL,
+    model_id    TEXT NOT NULL DEFAULT '',
+    scanned_at  INTEGER NOT NULL
+);
+
+-- 邮件助理提出的待用户确认的提议
+CREATE TABLE IF NOT EXISTS ai_mail_proposals (
+    id           INTEGER PRIMARY KEY,
+    message_id   INTEGER NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+    -- calendar_event（后续可扩展：draft_reply 等）
+    kind         TEXT NOT NULL,
+    -- 与 kind 对应的内容 JSON（日历事件为 CalendarEventProposal）
+    payload_json TEXT NOT NULL,
+    reason       TEXT NOT NULL DEFAULT '',
+    status       TEXT NOT NULL DEFAULT 'pending'
+                 CHECK (status IN ('pending','accepted','dismissed')),
+    created_at   INTEGER NOT NULL,
+    decided_at   INTEGER,
+    -- 同一封邮件同一种建议只保留一条：重新分析不会弹两次同样的确认
+    UNIQUE(message_id, kind)
+);
+CREATE INDEX IF NOT EXISTS ix_ai_mail_proposals_pending
+    ON ai_mail_proposals(status, id DESC);
+"#;
+
 /// v1 → v2 的纯加列 + 索引 + 数据整理。
 ///
 /// 注意：`messages` 清理依赖 `ON DELETE CASCADE`，调用方必须保持外键开启。
@@ -590,10 +622,11 @@ pub(crate) fn ensure_schema(mut conn: Connection, db_path: &Path) -> Result<Conn
             migrate_v6_to_v7(&mut conn)?;
             migrate_v7_to_v8(&mut conn)?;
             migrate_v8_to_v9(&mut conn)?;
+            migrate_v9_to_v10(&mut conn)?;
             tracing::info!(
                 elapsed_ms = started.elapsed().as_millis() as u64,
                 backup = %backup.display(),
-                "database migrated v1 -> v9"
+                "database migrated v1 -> v10"
             );
             Ok(conn)
         }
@@ -606,9 +639,10 @@ pub(crate) fn ensure_schema(mut conn: Connection, db_path: &Path) -> Result<Conn
             migrate_v6_to_v7(&mut conn)?;
             migrate_v7_to_v8(&mut conn)?;
             migrate_v8_to_v9(&mut conn)?;
+            migrate_v9_to_v10(&mut conn)?;
             tracing::info!(
                 elapsed_ms = started.elapsed().as_millis() as u64,
-                "database migrated v2 -> v9"
+                "database migrated v2 -> v10"
             );
             Ok(conn)
         }
@@ -620,9 +654,10 @@ pub(crate) fn ensure_schema(mut conn: Connection, db_path: &Path) -> Result<Conn
             migrate_v6_to_v7(&mut conn)?;
             migrate_v7_to_v8(&mut conn)?;
             migrate_v8_to_v9(&mut conn)?;
+            migrate_v9_to_v10(&mut conn)?;
             tracing::info!(
                 elapsed_ms = started.elapsed().as_millis() as u64,
-                "database migrated v3 -> v9"
+                "database migrated v3 -> v10"
             );
             Ok(conn)
         }
@@ -633,9 +668,10 @@ pub(crate) fn ensure_schema(mut conn: Connection, db_path: &Path) -> Result<Conn
             migrate_v6_to_v7(&mut conn)?;
             migrate_v7_to_v8(&mut conn)?;
             migrate_v8_to_v9(&mut conn)?;
+            migrate_v9_to_v10(&mut conn)?;
             tracing::info!(
                 elapsed_ms = started.elapsed().as_millis() as u64,
-                "database migrated v4 -> v9"
+                "database migrated v4 -> v10"
             );
             Ok(conn)
         }
@@ -645,9 +681,10 @@ pub(crate) fn ensure_schema(mut conn: Connection, db_path: &Path) -> Result<Conn
             migrate_v6_to_v7(&mut conn)?;
             migrate_v7_to_v8(&mut conn)?;
             migrate_v8_to_v9(&mut conn)?;
+            migrate_v9_to_v10(&mut conn)?;
             tracing::info!(
                 elapsed_ms = started.elapsed().as_millis() as u64,
-                "database migrated v5 -> v9"
+                "database migrated v5 -> v10"
             );
             Ok(conn)
         }
@@ -656,9 +693,10 @@ pub(crate) fn ensure_schema(mut conn: Connection, db_path: &Path) -> Result<Conn
             migrate_v6_to_v7(&mut conn)?;
             migrate_v7_to_v8(&mut conn)?;
             migrate_v8_to_v9(&mut conn)?;
+            migrate_v9_to_v10(&mut conn)?;
             tracing::info!(
                 elapsed_ms = started.elapsed().as_millis() as u64,
-                "database migrated v6 -> v9"
+                "database migrated v6 -> v10"
             );
             Ok(conn)
         }
@@ -666,18 +704,29 @@ pub(crate) fn ensure_schema(mut conn: Connection, db_path: &Path) -> Result<Conn
             let started = std::time::Instant::now();
             migrate_v7_to_v8(&mut conn)?;
             migrate_v8_to_v9(&mut conn)?;
+            migrate_v9_to_v10(&mut conn)?;
             tracing::info!(
                 elapsed_ms = started.elapsed().as_millis() as u64,
-                "database migrated v7 -> v9"
+                "database migrated v7 -> v10"
             );
             Ok(conn)
         }
         Some(8) => {
             let started = std::time::Instant::now();
             migrate_v8_to_v9(&mut conn)?;
+            migrate_v9_to_v10(&mut conn)?;
             tracing::info!(
                 elapsed_ms = started.elapsed().as_millis() as u64,
-                "database migrated v8 -> v9"
+                "database migrated v8 -> v10"
+            );
+            Ok(conn)
+        }
+        Some(9) => {
+            let started = std::time::Instant::now();
+            migrate_v9_to_v10(&mut conn)?;
+            tracing::info!(
+                elapsed_ms = started.elapsed().as_millis() as u64,
+                "database migrated v9 -> v10"
             );
             Ok(conn)
         }
@@ -705,6 +754,9 @@ fn create_schema(conn: &mut Connection) -> Result<(), CoreError> {
     // 漏了这一步新装用户就没有知识库表。
     tx.execute_batch(SCHEMA_V9_DDL)
         .map_err(|e| storage(format!("创建 v9 schema 失败: {e}")))?;
+    // v10 也是**纯建表**（邮件助理的两张表）：同样必须进新建库的累积链。
+    tx.execute_batch(SCHEMA_V10_DDL)
+        .map_err(|e| storage(format!("创建 v10 schema 失败: {e}")))?;
     tx.execute(
         "INSERT INTO meta(key, value) VALUES ('schema_version', ?1)",
         params![SCHEMA_VERSION.to_string()],
@@ -1069,6 +1121,29 @@ fn migrate_v8_to_v9(conn: &mut Connection) -> Result<(), CoreError> {
     check_foreign_keys(&tx)?;
     tx.commit()
         .map_err(|e| storage(format!("提交 v8→v9 迁移失败: {e}")))?;
+    Ok(())
+}
+
+/// v9 → v10：邮件助理**纯建表**（`ai_mail_scans` / `ai_mail_proposals`）。
+/// 不动任何既有表、不加列、不改索引；失败整事务回滚，版本号保持 9。
+fn migrate_v9_to_v10(conn: &mut Connection) -> Result<(), CoreError> {
+    const TARGET: u32 = 10;
+    let tx = conn
+        .transaction()
+        .map_err(|e| storage(format!("开始 v9→v10 迁移事务失败: {e}")))?;
+
+    tx.execute_batch(SCHEMA_V10_DDL)
+        .map_err(|e| storage(format!("执行 v9→v10 迁移失败: {e}")))?;
+
+    tx.execute(
+        "UPDATE meta SET value = ?1 WHERE key = 'schema_version'",
+        params![TARGET.to_string()],
+    )
+    .map_err(|e| storage(format!("写入 schema_version 失败: {e}")))?;
+
+    check_foreign_keys(&tx)?;
+    tx.commit()
+        .map_err(|e| storage(format!("提交 v9→v10 迁移失败: {e}")))?;
     Ok(())
 }
 

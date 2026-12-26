@@ -9,6 +9,7 @@ pub mod calendar;
 pub mod command;
 pub mod error;
 pub mod knowledge;
+pub mod mail_assistant;
 pub mod model;
 pub mod music;
 pub mod notify;
@@ -42,8 +43,8 @@ pub use calendar::{
     Calendar, CalendarEvent, CalendarEventDraft, CalendarEventId, CalendarEventStatus,
     CalendarException, CalendarId, CalendarSeries, CalendarSource, CalendarViewKind, DueReminder,
     EventOccurrence, ExpandedEvent, RecurrenceEditScope, RecurrenceError, RecurrenceLimits,
-    RecurrenceWarning, due_reminders, expand_event, is_valid_timezone, recurrence_until,
-    validate_draft,
+    RecurrenceWarning, due_reminders, expand_event, is_valid_timezone, parse_datetime_input,
+    recurrence_until, validate_draft,
 };
 pub use knowledge::{
     BGE_QUERY_PREFIX, CHUNK_OVERLAP_CHARS, ChunkHit, DEFAULT_MAIL_CAPACITY, DocumentSplitRequest,
@@ -58,6 +59,10 @@ pub use knowledge::{
     fold_for_fts, is_meaningful, match_entities, parse_split_response, plan_pdf_batches,
     reference_price_per_mtok, render_rag_context, rrf_fuse, shift_locator, split_structured,
     split_text_batches,
+};
+pub use mail_assistant::{
+    CalendarEventProposal, MAIL_ASSISTANT_PROMPT, MailAssistantAnalysis, MailProposal,
+    MailProposalAction, MailProposalId, MailProposalKind, MailProposalStatus, NewMailProposal,
 };
 pub use music::{MusicAction, MusicOp, MusicOrder, MusicOutcome, MusicQueue};
 pub use notify::{NotificationKind, NotificationPrefs};
@@ -108,7 +113,8 @@ pub use thread::{ThreadRow, thread_key, thread_root, thread_rows};
 /// v9 是 v0.5 的**纯建表**：`kb_documents` / `kb_chunks` / `kb_chunks_fts` /
 /// `kb_doc_entities`（外加独立文件里的 `kbvec.vec_chunks` 虚表），
 /// **不 ALTER 任何既有表**，所以回滚就是删表。
-pub const SCHEMA_VERSION: u32 = 9;
+/// v10 是邮件助理的**纯建表**：`ai_mail_scans` / `ai_mail_proposals`，同样不碰既有表。
+pub const SCHEMA_VERSION: u32 = 10;
 
 /// 应用显示名。
 pub const APP_NAME: &str = "MyEmail";
@@ -197,6 +203,11 @@ pub mod settings_key {
     /// **预留键，v0.3 未接线**，与 [`FEATURE_CALENDAR`] 同状态：无读取方、
     /// 无设置入口，改它不会关掉 AI 页。接线工作见 `doc/v3收尾项清单.md` D4。
     pub const FEATURE_AI: &str = "feature_ai";
+    /// 邮件助理开关：`1` 开启（**默认开启**，缺失也按开启处理；`0` 关闭）；
+    /// 开启后新到的收件箱邮件会交给模型分析。
+    pub const AI_MAIL_ASSISTANT: &str = "ai_mail_assistant";
+    /// 邮件助理的生效起点（unix 秒）：只分析这之后收到的邮件，避免回溯历史邮箱。
+    pub const AI_MAIL_ASSISTANT_SINCE: &str = "ai_mail_assistant_since";
 
     // ---- 知识库（v0.5）----
     /// 邮件自动入库的容量：只索引最新前 N 封；`0` = 关闭；缺失按默认 200。

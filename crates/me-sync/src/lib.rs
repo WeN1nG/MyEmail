@@ -12,6 +12,7 @@ pub mod engine;
 pub mod events;
 pub mod indexer;
 pub mod knowledge;
+mod mail_assistant;
 pub mod oauth_flow;
 pub mod tasks;
 mod threads;
@@ -86,6 +87,10 @@ pub struct Inner<S, F, M> {
     pub(crate) weather_state: Mutex<WeatherState>,
     /// AI 传输层；未注入时 AI 命令提示「尚未初始化」。
     pub(crate) ai_provider: RwLock<Option<Arc<dyn me_core::ai::AiProvider>>>,
+    /// 邮件助理开关（快路径闸门；持久真相在 `meta.ai_mail_assistant`）。
+    pub(crate) mail_assistant_enabled: AtomicBool,
+    /// 邮件助理分析串行化（全局 1 路）：后台读信不抢对话的模型并发预算。
+    pub(crate) mail_assistant_slots: tokio::sync::Semaphore,
     /// 会话内 AI 状态：配置、密钥兜底、隐私确认、进行中的流。
     pub(crate) ai_state: Mutex<AiState>,
     /// AI 音乐工具的等待表：`call_id -> 回执通道`。
@@ -184,6 +189,8 @@ where
                 weather_provider: RwLock::new(None),
                 weather_state: Mutex::new(WeatherState::default()),
                 ai_provider: RwLock::new(None),
+                mail_assistant_enabled: AtomicBool::new(false),
+                mail_assistant_slots: tokio::sync::Semaphore::new(1),
                 ai_state: Mutex::new(AiState::default()),
                 ai_music_pending: Mutex::new(HashMap::new()),
                 threads_running: AtomicBool::new(false),
@@ -198,6 +205,12 @@ where
         self.load_oauth_configs().await;
         self.load_ai_settings().await;
         self.startup();
+        // 启动补扫：默认开启 / 重启后，最近窗口里正文已缓存却还没分析过的邮件
+        // （例如刚收到就关掉应用，或老库刚升级）在这里补上，不必等用户点开邮件。
+        if self.inner.mail_assistant_enabled.load(Ordering::Relaxed) {
+            let service = self.clone();
+            tokio::spawn(async move { service.sweep_recent_mail_for_assistant().await });
+        }
 
         while let Some(command) = command_rx.recv().await {
             self.dispatch(command);
@@ -239,6 +252,16 @@ where
             oauth_google,
             oauth_microsoft,
         ) = loaded.unwrap_or_default();
+        let mail_assistant = self
+            .db(|s| {
+                Ok((
+                    s.get_setting(me_core::settings_key::AI_MAIL_ASSISTANT)?,
+                    s.get_setting(me_core::settings_key::AI_MAIL_ASSISTANT_SINCE)?,
+                ))
+            })
+            .await
+            .ok();
+        let (mail_assistant_flag, mail_assistant_since) = mail_assistant.unwrap_or_default();
 
         let body_backfill = backfill.as_deref() != Some("false");
         let theme = theme
@@ -291,6 +314,32 @@ where
         self.inner
             .draft_bulk_upload_declined
             .store(draft_bulk_upload_declined, Ordering::Relaxed);
+        // 邮件助理**默认开启**：没有显式写过 `0`（关闭）就按开启处理。
+        let ai_mail_assistant = mail_assistant_flag.as_deref() != Some("0");
+        if ai_mail_assistant
+            && mail_assistant_since
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .is_none()
+        {
+            // 老库升级后第一次运行：补一个「约 24 小时前」的生效起点，
+            // 让启动补扫能处理刚收到、尚未分析的邮件，不回溯更早历史。
+            let since = me_core::now_unix()
+                .saturating_sub(me_core::mail_assistant::MAIL_ASSISTANT_INITIAL_LOOKBACK_SECS);
+            let _ = self
+                .db(move |s| {
+                    s.set_setting(me_core::settings_key::AI_MAIL_ASSISTANT, "1")?;
+                    s.set_setting(
+                        me_core::settings_key::AI_MAIL_ASSISTANT_SINCE,
+                        &since.to_string(),
+                    )
+                })
+                .await;
+        }
+        self.inner
+            .mail_assistant_enabled
+            .store(ai_mail_assistant, Ordering::Relaxed);
 
         let music = self
             .db(|s| {
@@ -392,6 +441,7 @@ where
             music_dir,
             music_order,
             daily_briefing_prompt,
+            ai_mail_assistant,
             notification_prefs,
             knowledge,
         })
@@ -1129,6 +1179,18 @@ where
             Command::GenerateDailyAiBriefing => {
                 let service = self.clone();
                 tokio::spawn(async move { service.handle_daily_ai_briefing().await });
+            }
+            Command::SetAiMailAssistant { enabled } => {
+                let service = self.clone();
+                tokio::spawn(async move { service.handle_set_ai_mail_assistant(enabled).await });
+            }
+            Command::AcceptMailProposal { id } => {
+                let service = self.clone();
+                tokio::spawn(async move { service.handle_accept_mail_proposal(id).await });
+            }
+            Command::DismissMailProposal { id } => {
+                let service = self.clone();
+                tokio::spawn(async move { service.handle_dismiss_mail_proposal(id).await });
             }
             // 知识库命令在上面已经交给 `handle_knowledge_command`。这里逐个列出
             // 只是为了 match 的穷尽性——**刻意不用 `_ => {}`**：以后再加命令时，

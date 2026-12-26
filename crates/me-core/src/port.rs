@@ -737,6 +737,14 @@ pub trait ReadOnlyRepo: Send + Sync {
     ) -> Result<Vec<MessageSummary>, CoreError>;
     fn unread_count_readonly(&self, folder: FolderId) -> Result<u32, CoreError>;
     fn get_message_readonly(&self, id: MessageId) -> Result<Option<MessageSummary>, CoreError>;
+
+    /// 邮件助理的待确认提议（最新在前，单次 `LIMIT ≤ 50`）。
+    ///
+    /// 主线程读它画全局确认弹窗；只读、分页受限，和其余 `*_readonly` 同一口径。
+    fn list_pending_mail_proposals_readonly(
+        &self,
+        limit: u32,
+    ) -> Result<Vec<crate::mail_assistant::MailProposal>, CoreError>;
     fn list_drafts_readonly(&self, account: Option<AccountId>) -> Result<Vec<Draft>, CoreError>;
     fn get_draft_readonly(&self, id: DraftId) -> Result<Option<Draft>, CoreError>;
 

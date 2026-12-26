@@ -440,6 +440,58 @@ fn parse_until(value: &str) -> Result<i64, RecurrenceError> {
 }
 
 // ---------------------------------------------------------------------------
+// 时间输入解析
+// ---------------------------------------------------------------------------
+
+/// 解析日程时间输入。
+///
+/// 宽松优先级：RFC 3339 → 带时区但**省略秒** → 无时区（按本地时区）→ 纯日期。
+///
+/// AI 对话（`calendar_create`）与邮件助理共用这一份口径：模型写 `start` /
+/// `end` 时同样会省秒、漏时区，两个入口若各写一套，迟早会出现
+/// 「对话里能建、弹窗确认却报时间看不懂」的割裂。
+pub fn parse_datetime_input(raw: &str, all_day: bool) -> Option<i64> {
+    let raw = raw.trim();
+    if all_day && raw.len() == 10 {
+        let date = NaiveDate::parse_from_str(raw, "%Y-%m-%d").ok()?;
+        return Some(date.and_hms_opt(0, 0, 0)?.and_utc().timestamp());
+    }
+    if let Ok(parsed) = DateTime::parse_from_rfc3339(raw) {
+        return Some(parsed.timestamp());
+    }
+    // 带时区、秒可省；T 与空格两种写法都认。
+    for format in [
+        "%Y-%m-%dT%H:%M:%S%:z",
+        "%Y-%m-%dT%H:%M%:z",
+        "%Y-%m-%d %H:%M:%S%:z",
+        "%Y-%m-%d %H:%M%:z",
+    ] {
+        if let Ok(parsed) = DateTime::parse_from_str(raw, format) {
+            return Some(parsed.timestamp());
+        }
+    }
+    // 无时区：按**本地时区**解释。用户说「明天 9 点」指的就是本地 9 点。
+    for format in [
+        "%Y-%m-%dT%H:%M:%S",
+        "%Y-%m-%dT%H:%M",
+        "%Y-%m-%d %H:%M:%S",
+        "%Y-%m-%d %H:%M",
+    ] {
+        if let Ok(naive) = NaiveDateTime::parse_from_str(raw, format) {
+            return naive
+                .and_local_timezone(chrono::Local)
+                .single()
+                .map(|parsed| parsed.timestamp());
+        }
+    }
+    let date = NaiveDate::parse_from_str(raw, "%Y-%m-%d").ok()?;
+    date.and_hms_opt(0, 0, 0)?
+        .and_local_timezone(chrono::Local)
+        .single()
+        .map(|parsed| parsed.timestamp())
+}
+
+// ---------------------------------------------------------------------------
 // 展开
 // ---------------------------------------------------------------------------
 

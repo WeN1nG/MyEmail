@@ -395,6 +395,14 @@ impl ReadOnlyRepo for ReadOnlyStore {
         crate::messages::get_message_conn(&conn, id)
     }
 
+    fn list_pending_mail_proposals_readonly(
+        &self,
+        limit: u32,
+    ) -> Result<Vec<me_core::mail_assistant::MailProposal>, CoreError> {
+        let conn = self.conn()?;
+        crate::mail_assistant::list_pending_mail_proposals_conn(&conn, limit)
+    }
+
     fn list_drafts_readonly(
         &self,
         account: Option<me_core::AccountId>,

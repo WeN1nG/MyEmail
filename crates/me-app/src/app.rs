@@ -586,6 +586,57 @@ impl<R: ReadOnlyRepo + Clone + 'static> MyEmailApp<R> {
         }
     }
 
+    /// 重读待确认的邮件助理提议，并拼上来源邮件摘要。
+    ///
+    /// 过期的提议（日程时间已过）不弹：用户看到也来不及再添加；
+    /// 后端在「确认」时同样会拦截并自动忽略，两处口径一致。
+    fn refresh_mail_proposals(&mut self) {
+        self.state.mail_proposals_dirty = false;
+        let list = match self.repo.list_pending_mail_proposals_readonly(
+            me_core::mail_assistant::MAX_PENDING_MAIL_PROPOSALS,
+        ) {
+            Ok(list) => list,
+            Err(err) => {
+                self.report_error(ErrorScope::Global, err);
+                return;
+            }
+        };
+        let now = me_core::now_unix();
+        let mut views = Vec::new();
+        for proposal in list {
+            let me_core::mail_assistant::MailProposalAction::CalendarEvent(event) =
+                &proposal.action;
+            let expired = if event.all_day {
+                event.start_utc.saturating_add(86_400) <= now
+            } else {
+                event.start_utc.saturating_add(300) < now
+            };
+            if expired {
+                continue;
+            }
+            let (subject, from) = match self.repo.get_message_readonly(proposal.message) {
+                Ok(Some(message)) => (
+                    message
+                        .subject
+                        .filter(|value| !value.trim().is_empty())
+                        .unwrap_or_else(|| "(无主题)".to_string()),
+                    message
+                        .from
+                        .map(|address| address.display())
+                        .unwrap_or_else(|| "未知发件人".to_string()),
+                ),
+                _ => ("(来源邮件不可用)".to_string(), "—".to_string()),
+            };
+            views.push(views::assistant::MailProposalView {
+                proposal,
+                subject,
+                from,
+            });
+        }
+        self.state.mail_proposals = views;
+        self.state.mail_proposal_busy = false;
+    }
+
     fn refresh_weather(&mut self) {
         self.state.weather.dirty = false;
         let locations = match self.repo.list_weather_locations_readonly() {
@@ -1142,6 +1193,7 @@ impl<R: ReadOnlyRepo + Clone + 'static> MyEmailApp<R> {
                 music_dir,
                 music_order,
                 daily_briefing_prompt,
+                ai_mail_assistant,
                 notification_prefs,
                 knowledge,
             } => {
@@ -1166,6 +1218,7 @@ impl<R: ReadOnlyRepo + Clone + 'static> MyEmailApp<R> {
                 // 只回填已保存值，草稿留给弹窗打开时再拷——否则用户正在编辑的
                 // 内容会被一次设置重载悄悄覆盖。
                 self.state.daily_briefing_prompt = daily_briefing_prompt;
+                self.state.ai_mail_assistant = ai_mail_assistant;
                 self.state.notification_prefs = notification_prefs;
                 // 知识库：容量、确认标记、模型是否就绪、转换器探测结果。
                 // 模型状态变了要重拉列表（列表里的「向量」一栏依赖它）。
@@ -2003,6 +2056,35 @@ impl<R: ReadOnlyRepo + Clone + 'static> MyEmailApp<R> {
             Event::AiEntitiesChanged => {
                 self.state.ai_entities_dirty = true;
             }
+            Event::MailProposalsChanged => {
+                self.state.mail_proposals_dirty = true;
+                self.state.mail_proposal_busy = false;
+            }
+            Event::MailProposalResolved {
+                accepted,
+                title,
+                already_exists,
+                ..
+            } => {
+                self.state.mail_proposals_dirty = true;
+                self.state.mail_proposal_busy = false;
+                if accepted {
+                    let text = if already_exists {
+                        format!(
+                            "日历里已有相同日程：{}",
+                            me_core::truncate_chars(&title, 30)
+                        )
+                    } else {
+                        format!("已添加到日程：{}", me_core::truncate_chars(&title, 30))
+                    };
+                    self.state.toast(ToastKind::Success, text);
+                } else {
+                    self.state.toast(
+                        ToastKind::Info,
+                        format!("已忽略建议：{}", me_core::truncate_chars(&title, 30)),
+                    );
+                }
+            }
             Event::AiConfigChanged {
                 models,
                 active,
@@ -2322,6 +2404,9 @@ impl<R: ReadOnlyRepo + Clone + 'static> eframe::App for MyEmailApp<R> {
                 self.refresh_ai_entities();
             }
         }
+        if self.state.mail_proposals_dirty {
+            self.refresh_mail_proposals();
+        }
         if let Some(doc) = self.state.pending_kb_doc.take() {
             // AI 回答里的 `[kb:N]` chip 点出来：切到知识库并打开详情。
             views::switch_page(&mut self.state, Page::Knowledge);
@@ -2417,6 +2502,8 @@ impl<R: ReadOnlyRepo + Clone + 'static> eframe::App for MyEmailApp<R> {
         }
         views::calendar::new_calendar_dialog(&mut self.state, &mut commands, ctx);
         views::dialogs::show(&mut self.state, &mut commands, ctx);
+        // 邮件助理的确认弹窗与页面无关：不管停在哪一页都浮在最上面。
+        views::assistant::show(&mut self.state, &mut commands, ctx);
         // AI 设置是弹窗：只在 AI 页渲染，切走后自动收掉。
         if self.state.page == Page::AiChat {
             views::ai::settings_modal(&mut self.state, &mut commands, ctx);

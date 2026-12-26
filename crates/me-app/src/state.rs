@@ -335,6 +335,12 @@ pub struct UiState {
     pub music: crate::state::MusicState,
     /// AI 对话页状态（会话/消息/流缓冲/设置草稿）。
     pub ai: crate::views::ai::AiPageState,
+    /// 邮件助理的待确认提议（全局弹窗按顺序逐条询问）。
+    pub mail_proposals: Vec<crate::views::assistant::MailProposalView>,
+    /// 待确认提议是否需要重新从只读库读取。
+    pub mail_proposals_dirty: bool,
+    /// 正在等待后端处理当前提议（按钮置灰，防重复点击）。
+    pub mail_proposal_busy: bool,
     pub search: SearchState,
     pub sync_progress: Option<SyncProgressView>,
     pub index_progress: Option<IndexProgressView>,
@@ -363,6 +369,8 @@ pub struct UiState {
     pub attachment_dir: Option<PathBuf>,
     /// 用户自定义的每日简报提示词；**空串表示使用内置默认**。
     pub daily_briefing_prompt: String,
+    /// 邮件助理是否开启（设置页回显；真相在 `meta.ai_mail_assistant`）。
+    pub ai_mail_assistant: bool,
     /// 系统通知的类别开关（v0.5）。默认全开，缺失类别按开处理。
     pub notification_prefs: me_core::NotificationPrefs,
     /// 简报提示词的编辑草稿（弹窗打开时从上一行复制）。
@@ -481,6 +489,9 @@ impl Default for UiState {
             knowledge: crate::views::knowledge::KnowledgeState::default(),
             pending_kb_doc: None,
             ai: crate::views::ai::AiPageState::default(),
+            mail_proposals: Vec::new(),
+            mail_proposals_dirty: true,
+            mail_proposal_busy: false,
             search: SearchState::default(),
             sync_progress: None,
             index_progress: None,
@@ -499,6 +510,7 @@ impl Default for UiState {
             oauth_microsoft_tenant: String::new(),
             attachment_dir: None,
             daily_briefing_prompt: String::new(),
+            ai_mail_assistant: true,
             notification_prefs: me_core::NotificationPrefs::default(),
             daily_briefing_draft: String::new(),
             disk_low: false,

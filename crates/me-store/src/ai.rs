@@ -934,6 +934,66 @@ impl AiRepo for WritableStore {
         }
         Ok(out)
     }
+
+    fn is_mail_scanned(&self, message: me_core::MessageId) -> Result<bool, CoreError> {
+        let conn = self.lock();
+        crate::mail_assistant::is_mail_scanned_conn(&conn, message)
+    }
+
+    fn record_mail_scan(
+        &self,
+        message: me_core::MessageId,
+        outcome: &str,
+        model_id: &str,
+        scanned_at: i64,
+    ) -> Result<(), CoreError> {
+        let conn = self.lock();
+        crate::mail_assistant::record_mail_scan_conn(&conn, message, outcome, model_id, scanned_at)
+    }
+
+    fn insert_mail_proposal(
+        &self,
+        proposal: &me_core::mail_assistant::NewMailProposal,
+    ) -> Result<bool, CoreError> {
+        let conn = self.lock();
+        crate::mail_assistant::insert_mail_proposal_conn(&conn, proposal)
+    }
+
+    fn get_mail_proposal(
+        &self,
+        id: me_core::mail_assistant::MailProposalId,
+    ) -> Result<Option<me_core::mail_assistant::MailProposal>, CoreError> {
+        let conn = self.lock();
+        crate::mail_assistant::get_mail_proposal_conn(&conn, id)
+    }
+
+    fn list_pending_mail_proposals(
+        &self,
+        limit: u32,
+    ) -> Result<Vec<me_core::mail_assistant::MailProposal>, CoreError> {
+        let conn = self.lock();
+        crate::mail_assistant::list_pending_mail_proposals_conn(&conn, limit)
+    }
+
+    fn resolve_mail_proposal(
+        &self,
+        id: me_core::mail_assistant::MailProposalId,
+        status: me_core::mail_assistant::MailProposalStatus,
+        decided_at: i64,
+    ) -> Result<bool, CoreError> {
+        let conn = self.lock();
+        crate::mail_assistant::resolve_mail_proposal_conn(&conn, id, status, decided_at)
+    }
+
+    fn list_mail_assistant_candidates(
+        &self,
+        min_date: i64,
+        max_date: i64,
+        limit: u32,
+    ) -> Result<Vec<me_core::MessageId>, CoreError> {
+        let conn = self.lock();
+        crate::mail_assistant::list_mail_assistant_candidates_conn(&conn, min_date, max_date, limit)
+    }
 }
 
 impl AiMemoryRepo for WritableStore {

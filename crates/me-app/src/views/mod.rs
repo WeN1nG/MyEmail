@@ -2,6 +2,7 @@
 
 pub mod accounts;
 pub mod ai;
+pub mod assistant;
 pub mod calendar;
 pub mod compose;
 pub mod dialogs;

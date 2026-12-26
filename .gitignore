@@ -224,3 +224,6 @@ venv/
 /.plan/
 /plans/
 /.perf-audit
+# 11. 毕设与文档生成中间产物（非源码，不入库）
+/毕设/
+/output/
