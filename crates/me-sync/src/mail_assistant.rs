@@ -1,37 +1,26 @@
-//! 邮件助理用例层：新邮件正文落盘后，由 AI 先读一遍，必要时给出「待用户确认」的提议。
+//! 邮件助理用例层：提议确认与执行。
 //!
-//! 链路：
-//! 1. 正文补全（或打开邮件时按需下载）成功后调用 [`SyncService::queue_mail_assistant`]；
-//! 2. 资格判定：开关开、未分析过、收件箱、日期在生效起点之后且不超龄、正文已缓存；
-//! 3. 串行（全局 1 路）调用模型，要求严格 JSON，解析成 `CalendarEventProposal`；
-//! 4. 落 `ai_mail_proposals`（pending）并记 `ai_mail_scans`，发 `MailProposalsChanged`；
-//! 5. 用户点「添加到日程」时才由这里真正写日历；「忽略」只改状态。
+//! 新邮件分析已并入统一的 `mail_ai` 管线（[`crate::mail_ai`]）：一次模型调用同时
+//! 产出摘要与日程动作（新增 / 修改 / 删除），动作落 `ai_mail_proposals` 后在这里
+//! 等用户确认：
 //!
-//! 失败一律**不打断同步/补全**：分析是旁路，最坏的结果只是这封邮件没有建议。
+//! - 「添加到日程」→ 查重后 `create_event`；
+//! - 「修改日程」→ 快照冲突检测 → 以当前日程的日历/时区/重复规则/提醒为底更新；
+//! - 「删除日程」→ 快照冲突检测 → 软删除（重复日程作用于整条系列）；
+//! - 「忽略」只改状态，不碰日历。
+//!
+//! 邮件是外部输入：模型只提议，确认弹窗点确认才真正写日历。
 
-use std::sync::Arc;
-use std::sync::atomic::Ordering;
-use std::time::Duration;
-
-use me_core::ai::{
-    AiChatRequest, AiDeltaSink, AiProviderKind, AiWireMessage, CancelFlag, resolve_model,
-};
 use me_core::mail_assistant::{
-    MAIL_ASSISTANT_MAX_AGE_SECS, MAIL_ASSISTANT_SINCE_GRACE_SECS, MailAssistantAnalysis,
-    MailProposalAction, MailProposalId, MailProposalStatus, NewMailProposal,
-    build_mail_assistant_prompt, parse_mail_assistant_reply,
+    CalendarDeleteProposal, CalendarUpdateProposal, MailProposalAction, MailProposalId,
+    MailProposalStatus,
 };
-use me_core::model::{FolderRole, MessageId, now_unix};
+use me_core::model::{MessageId, now_unix};
 use me_core::port::StorePort;
-use me_core::{CalendarEventDraft, CoreError, Event, settings_key};
+use me_core::{CalendarEventDraft, CoreError, Event};
 
 use crate::SyncService;
 use crate::calendar::Actor;
-
-/// 单次邮件分析的模型输出上限（token）。
-const ASSISTANT_MAX_OUTPUT_TOKENS: u32 = 800;
-/// 单次分析的总超时：邮件助理是后台旁路，不值得为它挂住队列太久。
-const ASSISTANT_TIMEOUT: Duration = Duration::from_secs(90);
 
 impl<S, F, M> SyncService<S, F, M>
 where
@@ -39,319 +28,8 @@ where
     F: me_core::port::ImapSessionFactory + 'static,
     M: me_core::port::SmtpSender + 'static,
 {
-    /// 正文缓存成功后排队分析（非阻塞）。
-    ///
-    /// 开关关闭时直接返回（原子快路径）；真正的资格判定（收件箱 / 时间窗 /
-    /// 是否已分析）在任务里查库，避免补全循环为每封历史邮件都等一次查询。
-    pub(crate) fn queue_mail_assistant(&self, message: MessageId) {
-        if !self.inner.mail_assistant_enabled.load(Ordering::Relaxed) {
-            return;
-        }
-        let service = self.clone();
-        tokio::spawn(async move {
-            if let Err(err) = service.analyze_mail_for_assistant(message).await {
-                tracing::warn!(
-                    message = message.0,
-                    error = %err.user_message(),
-                    "邮件助理分析失败"
-                );
-            }
-        });
-    }
-
-    pub(crate) async fn handle_set_ai_mail_assistant(&self, enabled: bool) {
-        let was_enabled = self.inner.mail_assistant_enabled.load(Ordering::Relaxed);
-        let now = now_unix();
-        let result = self
-            .db(move |s| {
-                s.set_setting(
-                    settings_key::AI_MAIL_ASSISTANT,
-                    if enabled { "1" } else { "0" },
-                )?;
-                // 每次从关到开都重置生效起点：只处理这之后收到的邮件，
-                // 不倒扫历史邮箱（也不会为开启前的老邮件产生模型费用）。
-                if enabled && !was_enabled {
-                    s.set_setting(settings_key::AI_MAIL_ASSISTANT_SINCE, &now.to_string())?;
-                }
-                Ok(())
-            })
-            .await;
-        match result {
-            Ok(()) => {
-                self.inner
-                    .mail_assistant_enabled
-                    .store(enabled, Ordering::Relaxed);
-                tracing::info!(enabled, "邮件助理开关已更新");
-                if enabled && !was_enabled {
-                    self.sweep_recent_mail_for_assistant().await;
-                }
-            }
-            Err(err) => {
-                tracing::warn!(error = %err.user_message(), "保存邮件助理开关失败");
-                self.emit_ai_error(err).await;
-            }
-        }
-    }
-
-    /// 开启后立刻补扫「开启前 1 小时宽限内收到且正文已缓存」的邮件。
-    ///
-    /// 这几封本来就满足资格（`assistant_candidate` 的宽限窗口），但它们的正文缓存
-    /// 发生在开关打开之前，不会再触发 `queue_mail_assistant`；不补扫的话，
-    /// 用户刚收信就打开开关（或重开应用后才开开关）会一直等不到弹窗。
-    pub(crate) async fn sweep_recent_mail_for_assistant(&self) {
-        let now = now_unix();
-        let candidates = self
-            .db(move |s| {
-                if s.get_setting(settings_key::AI_MAIL_ASSISTANT)?.as_deref() == Some("0") {
-                    return Ok(Vec::new());
-                }
-                let Some(since) = s
-                    .get_setting(settings_key::AI_MAIL_ASSISTANT_SINCE)?
-                    .and_then(|value| value.trim().parse::<i64>().ok())
-                else {
-                    return Ok(Vec::new());
-                };
-                let floor = since
-                    .saturating_sub(MAIL_ASSISTANT_SINCE_GRACE_SECS)
-                    .max(now.saturating_sub(MAIL_ASSISTANT_MAX_AGE_SECS));
-                let ceil = now.saturating_add(86_400);
-                s.list_mail_assistant_candidates(floor, ceil, 20)
-            })
-            .await;
-        let candidates = match candidates {
-            Ok(list) => list,
-            Err(err) => {
-                tracing::warn!(
-                    error = %err.user_message(),
-                    "读取邮件助理补扫候选失败"
-                );
-                return;
-            }
-        };
-        for message in candidates {
-            if !self.inner.mail_assistant_enabled.load(Ordering::Relaxed) {
-                return;
-            }
-            if let Err(err) = self.analyze_mail_for_assistant(message).await {
-                tracing::warn!(
-                    message = message.0,
-                    error = %err.user_message(),
-                    "邮件助理补扫失败"
-                );
-            }
-        }
-    }
-
-    /// 资格判定：返回 Some 说明这封邮件应当被分析。
-    async fn assistant_candidate(
-        &self,
-        message: MessageId,
-    ) -> Result<Option<me_core::MessageSummary>, CoreError> {
-        let now = now_unix();
-        self.db(move |s| {
-            if s.get_setting(settings_key::AI_MAIL_ASSISTANT)?.as_deref() == Some("0") {
-                return Ok(None);
-            }
-            let Some(since) = s
-                .get_setting(settings_key::AI_MAIL_ASSISTANT_SINCE)?
-                .and_then(|value| value.trim().parse::<i64>().ok())
-            else {
-                return Ok(None);
-            };
-            if s.is_mail_scanned(message)? {
-                return Ok(None);
-            }
-            let Some(summary) = s.get_message(message)? else {
-                return Ok(None);
-            };
-            let Some(folder) = s.get_folder(summary.folder)? else {
-                return Ok(None);
-            };
-            if folder.role != FolderRole::Inbox || !summary.body_cached {
-                return Ok(None);
-            }
-            let date = summary.date.unwrap_or(0);
-            let floor = since
-                .saturating_sub(MAIL_ASSISTANT_SINCE_GRACE_SECS)
-                .max(now.saturating_sub(MAIL_ASSISTANT_MAX_AGE_SECS));
-            // 上限留一天时钟容差：发件人时钟超前的邮件不该被当成老邮件丢掉。
-            if date < floor || date > now.saturating_add(86_400) {
-                return Ok(None);
-            }
-            Ok(Some(summary))
-        })
-        .await
-    }
-
-    async fn record_assistant_scan(
-        &self,
-        message: MessageId,
-        outcome: &'static str,
-        model_id: String,
-        scanned_at: i64,
-    ) {
-        let result = self
-            .db(move |s| s.record_mail_scan(message, outcome, &model_id, scanned_at))
-            .await;
-        if let Err(err) = result {
-            tracing::warn!(
-                message = message.0,
-                error = %err.user_message(),
-                "写入邮件助理扫描记录失败"
-            );
-        }
-    }
-
-    async fn analyze_mail_for_assistant(&self, message: MessageId) -> Result<(), CoreError> {
-        if !self.inner.mail_assistant_enabled.load(Ordering::Relaxed) {
-            return Ok(());
-        }
-        let Some(summary) = self.assistant_candidate(message).await? else {
-            return Ok(());
-        };
-        let now = now_unix();
-        let paths = self.inner.paths.clone();
-        let body = tokio::task::spawn_blocking(move || me_store::cache::read_body(&paths, message))
-            .await
-            .map_err(|join| CoreError::storage(format!("读取正文任务失败：{join}")))?
-            .map_err(|err| CoreError::storage(format!("读取正文失败：{err}")))?;
-        let Some(body) = body else {
-            return Ok(());
-        };
-
-        // 模型 / 隐私确认 / 凭证：任何一项不满足就静默跳过，**不落扫描标记**——
-        // 用户配置好模型后，这封邮件重新排队时还有机会被分析。
-        let (models, active) = self.models_snapshot();
-        let Some(model) = resolve_model(&models, None, active.as_deref()).cloned() else {
-            return Ok(());
-        };
-        let acked = self
-            .inner
-            .ai_state
-            .lock()
-            .map(|state| state.privacy_ack(model.kind))
-            .unwrap_or(false);
-        if !acked {
-            return Ok(());
-        }
-        let mut config = model.to_config();
-        let budget = model
-            .max_output_tokens
-            .clamp(128, ASSISTANT_MAX_OUTPUT_TOKENS);
-        config.max_output_tokens = budget;
-        let credential = Self::ai_credential(&model);
-        if credential.is_none()
-            && !(model.kind == AiProviderKind::OpenAiCompatible && config.is_loopback())
-        {
-            return Ok(());
-        }
-        let Some(provider) = self.ai_provider() else {
-            return Ok(());
-        };
-
-        let prompt = build_mail_assistant_prompt(&summary, &body, now);
-        let request = AiChatRequest {
-            config,
-            credential,
-            system: me_core::mail_assistant::MAIL_ASSISTANT_PROMPT.to_string(),
-            messages: vec![AiWireMessage::User { content: prompt }],
-            tools: Vec::new(),
-            max_output_tokens: budget,
-        };
-
-        // 全局串行：后台读信不能抢对话的模型并发预算，也避免一堆新邮件同时打满限流。
-        let _permit = match self.inner.mail_assistant_slots.acquire().await {
-            Ok(permit) => permit,
-            Err(_) => return Ok(()),
-        };
-        if !self.inner.mail_assistant_enabled.load(Ordering::Relaxed) {
-            return Ok(());
-        }
-        // 等锁的这段时间里可能已被打开邮件的路径分析过：再查一次，避免重复计费。
-        let already_scanned = self.db(move |s| s.is_mail_scanned(message)).await?;
-        if already_scanned {
-            return Ok(());
-        }
-
-        let sink: AiDeltaSink = Arc::new(|_| {});
-        let result = tokio::time::timeout(
-            ASSISTANT_TIMEOUT,
-            provider.stream_chat(request, sink, CancelFlag::new()),
-        )
-        .await;
-        let turn = match result {
-            Ok(Ok(turn)) => turn,
-            Ok(Err(err)) => {
-                tracing::warn!(
-                    message = message.0,
-                    error = %err.user_message(),
-                    "邮件助理分析请求失败"
-                );
-                let model_id = model.id.clone();
-                let at = now_unix();
-                self.record_assistant_scan(message, "failed", model_id, at)
-                    .await;
-                return Ok(());
-            }
-            Err(_) => {
-                tracing::warn!(message = message.0, "邮件助理分析超时");
-                let model_id = model.id.clone();
-                let at = now_unix();
-                self.record_assistant_scan(message, "failed", model_id, at)
-                    .await;
-                return Ok(());
-            }
-        };
-
-        let decision_at = now_unix();
-        let analysis = match parse_mail_assistant_reply(&turn.text, decision_at) {
-            Ok(analysis) => analysis,
-            Err(err) => {
-                tracing::warn!(
-                    message = message.0,
-                    error = %err.user_message(),
-                    "邮件助理输出无法解析"
-                );
-                let model_id = model.id.clone();
-                self.record_assistant_scan(message, "failed", model_id, decision_at)
-                    .await;
-                return Ok(());
-            }
-        };
-
-        match analysis {
-            MailAssistantAnalysis::Nothing => {
-                let model_id = model.id.clone();
-                self.record_assistant_scan(message, "none", model_id, decision_at)
-                    .await;
-                tracing::debug!(message = message.0, "邮件助理：这封邮件没有可提议的事项");
-            }
-            MailAssistantAnalysis::Propose { action, reason } => {
-                let title = action.title().to_string();
-                let new = NewMailProposal {
-                    message,
-                    action,
-                    reason,
-                    created_at: decision_at,
-                };
-                let created = self.db(move |s| s.insert_mail_proposal(&new)).await?;
-                let model_id = model.id.clone();
-                self.record_assistant_scan(message, "proposed", model_id, decision_at)
-                    .await;
-                if created {
-                    tracing::info!(
-                        message = message.0,
-                        title = %title,
-                        "邮件助理提出一条待确认提议"
-                    );
-                    self.emit(Event::MailProposalsChanged).await;
-                }
-            }
-        }
-        Ok(())
-    }
-
-    pub(crate) async fn handle_accept_mail_proposal(&self, id: MailProposalId) {
+    #[doc(hidden)]
+    pub async fn handle_accept_mail_proposal(&self, id: MailProposalId) {
         match self.accept_mail_proposal(id).await {
             Ok(Some((title, already_exists))) => {
                 self.emit(Event::MailProposalResolved {
@@ -368,13 +46,14 @@ where
             }
             Err(err) => {
                 self.emit_ai_error(err).await;
-                // 无论失败原因（时间已过 / 写库失败），都让界面重读，避免按钮卡住。
+                // 无论失败原因（时间已过 / 快照冲突 / 写库失败），都让界面重读，避免按钮卡住。
                 self.emit(Event::MailProposalsChanged).await;
             }
         }
     }
 
-    pub(crate) async fn handle_dismiss_mail_proposal(&self, id: MailProposalId) {
+    #[doc(hidden)]
+    pub async fn handle_dismiss_mail_proposal(&self, id: MailProposalId) {
         let now = now_unix();
         let result = self
             .db(move |s| {
@@ -408,6 +87,12 @@ where
         }
     }
 
+    async fn dismiss_proposal(&self, id: MailProposalId, now: i64) {
+        let _ = self
+            .db(move |s| s.resolve_mail_proposal(id, MailProposalStatus::Dismissed, now))
+            .await;
+    }
+
     /// 返回 `Some((标题, 是否已有相同日程))`；`None` = 提议不存在或已不是待确认。
     async fn accept_mail_proposal(
         &self,
@@ -419,8 +104,28 @@ where
         if proposal.status != MailProposalStatus::Pending {
             return Ok(None);
         }
-        let MailProposalAction::CalendarEvent(event) = proposal.action;
         let now = now_unix();
+        match proposal.action.clone() {
+            MailProposalAction::CalendarEvent(event) => {
+                self.accept_calendar_event(id, proposal.message, event, now)
+                    .await
+            }
+            MailProposalAction::CalendarUpdate(update) => {
+                self.accept_calendar_update(id, update, now).await
+            }
+            MailProposalAction::CalendarDelete(delete) => {
+                self.accept_calendar_delete(id, delete, now).await
+            }
+        }
+    }
+
+    async fn accept_calendar_event(
+        &self,
+        id: MailProposalId,
+        message: MessageId,
+        event: me_core::mail_assistant::CalendarEventProposal,
+        now: i64,
+    ) -> Result<Option<(String, bool)>, CoreError> {
         let expired = if event.all_day {
             event.start_utc.saturating_add(86_400) <= now
         } else {
@@ -428,15 +133,12 @@ where
         };
         if expired {
             // 过期的建议留在列表里只会反复被点：直接标 dismissed。
-            let _ = self
-                .db(move |s| s.resolve_mail_proposal(id, MailProposalStatus::Dismissed, now))
-                .await;
+            self.dismiss_proposal(id, now).await;
             return Err(CoreError::validation(
                 "这条建议的日程时间已经过去，已自动忽略",
             ));
         }
 
-        let message = proposal.message;
         let subject = self
             .db(move |s| s.get_message(message))
             .await?
@@ -487,92 +189,131 @@ where
         );
         Ok(Some((created.summary, false)))
     }
+
+    async fn accept_calendar_update(
+        &self,
+        id: MailProposalId,
+        update: CalendarUpdateProposal,
+        now: i64,
+    ) -> Result<Option<(String, bool)>, CoreError> {
+        let Some(current) = self.db(move |s| s.get_event(update.event_id)).await? else {
+            self.dismiss_proposal(id, now).await;
+            return Err(CoreError::validation("目标日程已不存在"));
+        };
+        if current.deleted_at.is_some() {
+            self.dismiss_proposal(id, now).await;
+            return Err(CoreError::validation("目标日程已不存在"));
+        }
+        // 快照冲突：生成提议后用户手动改过 → 自动作废，不静默覆盖。
+        if !update.snapshot_matches(&current) {
+            self.dismiss_proposal(id, now).await;
+            tracing::info!(
+                proposal = id.0,
+                event = update.event_id.0,
+                "目标日程在提议后已变化，提议已失效"
+            );
+            return Err(CoreError::validation(
+                "目标日程在提议后已变化，请重新分析该邮件",
+            ));
+        }
+        // 修改后的日程已经结束 → 自动忽略（允许修改进行中的日程）。
+        if update.end_utc <= now {
+            self.dismiss_proposal(id, now).await;
+            return Err(CoreError::validation(
+                "这条建议的日程时间已经过去，已自动忽略",
+            ));
+        }
+        // 保留当前日程的日历 / 时区 / 重复规则 / 例外 / 提醒，只替换模型给出的字段。
+        let draft = CalendarEventDraft {
+            calendar_id: current.calendar_id,
+            summary: update.title.clone(),
+            description: update.description.clone(),
+            location: update.location.clone(),
+            start_utc: update.start_utc,
+            end_utc: update.end_utc,
+            all_day: update.all_day,
+            timezone: current.timezone.clone(),
+            rrule: current.rrule.clone(),
+            exdates: current.exdates.clone(),
+            reminders: current.reminders.clone(),
+        };
+        let updated = self
+            .update_event(update.event_id, draft, Actor::Assistant)
+            .await?;
+        self.db(move |s| s.resolve_mail_proposal(id, MailProposalStatus::Accepted, now))
+            .await?;
+        tracing::info!(
+            proposal = id.0,
+            event = update.event_id.0,
+            old_title = %current.summary,
+            new_title = %updated.summary,
+            "用户在确认弹窗中接受邮件助理提议，已修改日程"
+        );
+        Ok(Some((updated.summary, false)))
+    }
+
+    async fn accept_calendar_delete(
+        &self,
+        id: MailProposalId,
+        delete: CalendarDeleteProposal,
+        now: i64,
+    ) -> Result<Option<(String, bool)>, CoreError> {
+        let Some(current) = self.db(move |s| s.get_event(delete.event_id)).await? else {
+            self.dismiss_proposal(id, now).await;
+            return Err(CoreError::validation("目标日程已不存在"));
+        };
+        if current.deleted_at.is_some() {
+            self.dismiss_proposal(id, now).await;
+            return Err(CoreError::validation("目标日程已不存在"));
+        }
+        if !delete.snapshot_matches(&current) {
+            self.dismiss_proposal(id, now).await;
+            tracing::info!(
+                proposal = id.0,
+                event = delete.event_id.0,
+                "目标日程在提议后已变化，提议已失效"
+            );
+            return Err(CoreError::validation(
+                "目标日程在提议后已变化，请重新分析该邮件",
+            ));
+        }
+        self.delete_event(delete.event_id, Actor::Assistant).await?;
+        self.db(move |s| s.resolve_mail_proposal(id, MailProposalStatus::Accepted, now))
+            .await?;
+        tracing::info!(
+            proposal = id.0,
+            event = delete.event_id.0,
+            title = %delete.target_title,
+            "用户在确认弹窗中接受邮件助理提议，已删除日程"
+        );
+        Ok(Some((delete.target_title, false)))
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Mutex;
-    use std::sync::atomic::AtomicUsize;
+    use std::sync::Arc;
 
-    use me_core::ai::{AiDelta, AiDeltaSink, AiFuture, AiModel, AiProvider, AiTurnResult};
+    use me_core::calendar::{CalendarEvent, CalendarEventId, CalendarSource};
+    use me_core::mail_assistant::{
+        CalendarDeleteProposal, CalendarEventProposal, CalendarUpdateProposal, NewMailProposal,
+    };
     use me_core::model::{Address, AuthMethod, DateSource, Endpoint, Flags, NewMessage, TlsMode};
     use me_core::port::{
         AccountRepo, AiRepo, CalendarRepo, FolderInfo, FolderRepo, MessageRepo, ReadOnlyRepo,
     };
     use me_store::Store;
 
-    /// 脚本化模型：记录收到的请求，按固定文本返回。
-    struct ScriptProvider {
-        reply: String,
-        calls: AtomicUsize,
-        systems: Mutex<Vec<String>>,
-        user_messages: Mutex<Vec<String>>,
-        tool_counts: Mutex<Vec<usize>>,
-    }
-
-    impl ScriptProvider {
-        fn new(reply: &str) -> Arc<Self> {
-            Arc::new(Self {
-                reply: reply.to_string(),
-                calls: AtomicUsize::new(0),
-                systems: Mutex::new(Vec::new()),
-                user_messages: Mutex::new(Vec::new()),
-                tool_counts: Mutex::new(Vec::new()),
-            })
-        }
-    }
-
-    impl AiProvider for ScriptProvider {
-        fn stream_chat(
-            &self,
-            request: AiChatRequest,
-            sink: AiDeltaSink,
-            _cancel: CancelFlag,
-        ) -> AiFuture<Result<AiTurnResult, CoreError>> {
-            self.calls.fetch_add(1, Ordering::SeqCst);
-            if let Ok(mut systems) = self.systems.lock() {
-                systems.push(request.system.clone());
-            }
-            if let Ok(mut tools) = self.tool_counts.lock() {
-                tools.push(request.tools.len());
-            }
-            if let Ok(mut users) = self.user_messages.lock() {
-                for message in &request.messages {
-                    if let AiWireMessage::User { content } = message {
-                        users.push(content.clone());
-                    }
-                }
-            }
-            let reply = self.reply.clone();
-            Box::pin(async move {
-                sink(AiDelta::Text(reply.clone()));
-                Ok(AiTurnResult {
-                    text: reply,
-                    tool_calls: Vec::new(),
-                    input_tokens: Some(100),
-                    output_tokens: Some(20),
-                    stop_reason: Some("end_turn".to_string()),
-                })
-            })
-        }
-    }
-
-    fn seed_mail(store: &Store, date: i64, inbox: bool) -> MessageId {
-        use std::sync::atomic::AtomicU32;
-        static NEXT_ACCOUNT: AtomicU32 = AtomicU32::new(1);
+    fn seed_mail(store: &Store, now: i64) -> MessageId {
         let writable = store.writable();
-        let email = format!(
-            "alice{}@example.com",
-            NEXT_ACCOUNT.fetch_add(1, Ordering::SeqCst)
-        );
         let account = writable
             .create_account(&me_core::command::AccountDraft {
-                email: email.clone(),
+                email: "alice@example.com".into(),
                 display_name: Some("测试用户".into()),
                 imap: Endpoint::new("imap.example.com", 993, TlsMode::Implicit),
                 smtp: Endpoint::new("smtp.example.com", 465, TlsMode::Implicit),
-                auth_user: email,
+                auth_user: "alice@example.com".into(),
                 auth_secret: Some("secret".into()),
                 auth_method: AuthMethod::Password,
                 oauth_provider: None,
@@ -584,17 +325,12 @@ mod tests {
             .upsert_folder(
                 account.id,
                 &FolderInfo {
-                    name: if inbox { "INBOX" } else { "Archive" }.into(),
+                    name: "INBOX".into(),
                     delimiter: Some('/'),
-                    attributes: if inbox {
-                        vec!["\\Inbox".into()]
-                    } else {
-                        Vec::new()
-                    },
+                    attributes: vec!["\\Inbox".into()],
                 },
             )
             .expect("folder");
-        let body = "王经理邀请你参加项目评审会：2026-12-16 15:00-16:00，3 楼会议室。";
         let inserted = writable
             .insert_messages(
                 account.id,
@@ -606,7 +342,7 @@ mod tests {
                     from: Some(Address::new(Some("王经理".into()), "manager@example.com")),
                     to: vec![Address::new(Some("我".into()), "alice@example.com")],
                     cc: vec![],
-                    date: Some(date),
+                    date: Some(now),
                     date_source: DateSource::Header,
                     size: Some(2048),
                     flags: Flags::NONE,
@@ -617,35 +353,52 @@ mod tests {
                 1,
             )
             .expect("insert");
-        let id = inserted[0].id;
-        let paths = store.paths();
-        let path = me_store::cache::write_body(&paths, id, body).expect("write body");
+        inserted[0].id
+    }
+
+    fn seed_event(
+        store: &Store,
+        summary: &str,
+        start_utc: i64,
+        end_utc: i64,
+        rrule: Option<&str>,
+        reminders: Vec<u32>,
+    ) -> CalendarEvent {
+        let writable = store.writable();
+        let calendar = writable.ensure_default_calendar().expect("calendar");
+        let draft = CalendarEventDraft {
+            calendar_id: calendar.id,
+            summary: summary.into(),
+            description: Some("原备注".into()),
+            location: Some("3 楼会议室".into()),
+            start_utc,
+            end_utc,
+            all_day: false,
+            timezone: None,
+            rrule: rrule.map(str::to_string),
+            exdates: Vec::new(),
+            reminders,
+        };
+        let until = me_core::recurrence_until(draft.rrule.as_deref(), start_utc, None)
+            .ok()
+            .flatten();
         writable
-            .set_body_cached(id, &path.to_string_lossy(), body, Some("snippet"))
-            .expect("cache body");
-        id
+            .create_event(&draft, until, CalendarSource::Local)
+            .expect("create event")
     }
 
     struct Harness {
         _dir: tempfile::TempDir,
         store: Store,
         service: SyncService<me_store::WritableStore, me_proto::ProtoFactory, me_proto::ProtoSmtp>,
-        provider: Arc<ScriptProvider>,
         events: tokio::sync::mpsc::Receiver<Event>,
     }
 
-    fn harness(reply: &str) -> Harness {
+    fn harness() -> Harness {
         let dir = tempfile::tempdir().expect("tempdir");
         let store = Store::open(dir.path()).expect("open");
         let (tx, rx) = tokio::sync::mpsc::channel::<Event>(256);
         let events = crate::events::EventSender::new(tx, Arc::new(|| {}));
-        let provider = ScriptProvider::new(reply);
-        let mut profile = AiModel::preset(
-            AiProviderKind::Anthropic,
-            "m1".to_string(),
-            "测试模型".to_string(),
-        );
-        profile.api_key = "sk-test".to_string();
         let service = SyncService::new(
             store.writable(),
             me_proto::ProtoFactory,
@@ -653,15 +406,11 @@ mod tests {
             store.paths(),
             events,
             Arc::new(crate::NoopBrowser),
-        )
-        .with_ai_provider(provider.clone())
-        .with_ai_models(vec![profile], Some("m1".to_string()))
-        .with_ai_privacy_ack();
+        );
         Harness {
             _dir: dir,
             store,
             service,
-            provider,
             events: rx,
         }
     }
@@ -674,103 +423,62 @@ mod tests {
         events
     }
 
-    const EVENT_REPLY: &str = r#"{"action":"add_calendar_event","reason":"邮件里约了项目评审会","title":"项目评审会议","start":"2099-01-01T15:00:00+08:00","end":"2099-01-01T16:00:00+08:00","location":"3 楼会议室","description":"评审 Q4 方案"}"#;
-
-    #[tokio::test]
-    async fn new_mail_becomes_pending_proposal_and_keeps_scan_marker() {
-        let mut h = harness(EVENT_REPLY);
-        let now = now_unix();
-        let id = seed_mail(&h.store, now, true);
-        h.service.handle_set_ai_mail_assistant(true).await;
-
-        h.service
-            .analyze_mail_for_assistant(id)
-            .await
-            .expect("analyze");
-
-        assert_eq!(h.provider.calls.load(Ordering::SeqCst), 1);
-        assert_eq!(
-            *h.provider.systems.lock().unwrap().first().unwrap(),
-            me_core::mail_assistant::MAIL_ASSISTANT_PROMPT
-        );
-        assert_eq!(*h.provider.tool_counts.lock().unwrap().first().unwrap(), 0);
-        let prompt = h
-            .provider
-            .user_messages
-            .lock()
-            .unwrap()
-            .first()
-            .cloned()
-            .unwrap();
-        assert!(prompt.contains("项目评审会议邀请"), "{prompt}");
-        assert!(
-            prompt.contains("项目评审会：2026-12-16 15:00-16:00"),
-            "{prompt}"
-        );
-
-        let pending = h
-            .store
+    fn insert_proposal(
+        store: &Store,
+        message: MessageId,
+        action: MailProposalAction,
+    ) -> MailProposalId {
+        let new = NewMailProposal {
+            message,
+            reason: "测试".into(),
+            action,
+            created_at: now_unix(),
+        };
+        store.writable().insert_mail_proposal(&new).expect("insert");
+        store
             .read_only()
             .list_pending_mail_proposals_readonly(20)
-            .unwrap();
-        assert_eq!(pending.len(), 1, "应产生一条待确认提议");
-        assert_eq!(pending[0].action.title(), "项目评审会议");
-        assert_eq!(pending[0].message, id);
-        assert!(h.store.writable().is_mail_scanned(id).unwrap());
-        let events = drain(&mut h.events);
-        assert!(
-            events
-                .iter()
-                .any(|event| matches!(event, Event::MailProposalsChanged)),
-            "应通知界面刷新待确认列表"
-        );
+            .expect("list")
+            .into_iter()
+            .max_by_key(|proposal| proposal.id)
+            .expect("pending")
+            .id
+    }
 
-        // 同一封邮件不会被分析第二次（不会重复计费）。
-        h.service
-            .analyze_mail_for_assistant(id)
-            .await
-            .expect("again");
-        assert_eq!(h.provider.calls.load(Ordering::SeqCst), 1);
+    fn add_action(title: &str, start: i64, end: i64) -> MailProposalAction {
+        MailProposalAction::CalendarEvent(CalendarEventProposal {
+            title: title.into(),
+            start_utc: start,
+            end_utc: end,
+            all_day: false,
+            location: Some("3 楼会议室".into()),
+            description: Some("评审 Q4 方案".into()),
+        })
     }
 
     #[tokio::test]
-    async fn accepting_proposal_creates_calendar_event_with_source_note() {
-        let mut h = harness(EVENT_REPLY);
+    async fn accepting_add_proposal_creates_calendar_event_with_source_note() {
+        let mut h = harness();
         let now = now_unix();
-        let id = seed_mail(&h.store, now, true);
-        h.service.handle_set_ai_mail_assistant(true).await;
-        h.service
-            .analyze_mail_for_assistant(id)
-            .await
-            .expect("analyze");
-        let pending = h
-            .store
-            .read_only()
-            .list_pending_mail_proposals_readonly(20)
-            .unwrap();
-        let proposal_id = pending[0].id;
-        let _ = drain(&mut h.events);
+        let message = seed_mail(&h.store, now);
+        let start = now + 86_400;
+        let id = insert_proposal(
+            &h.store,
+            message,
+            add_action("项目评审会议", start, start + 3600),
+        );
 
-        h.service.handle_accept_mail_proposal(proposal_id).await;
+        h.service.handle_accept_mail_proposal(id).await;
 
         let events = drain(&mut h.events);
-        assert!(
-            events
-                .iter()
-                .any(|event| matches!(event, Event::CalendarEventsChanged { .. })),
-            "应通知日历刷新"
-        );
-        assert!(
-            events.iter().any(|event| matches!(
-                event,
-                Event::MailProposalResolved {
-                    accepted: true,
-                    already_exists: false,
-                    ..
-                }
-            )),
-            "应通知界面确认成功"
-        );
+        assert!(events.iter().any(|event| matches!(
+            event,
+            Event::MailProposalResolved {
+                accepted: true,
+                already_exists: false,
+                ..
+            }
+        )));
         let calendar = h.store.writable().ensure_default_calendar().unwrap();
         let series = h
             .store
@@ -779,11 +487,7 @@ mod tests {
             .unwrap();
         assert_eq!(series.len(), 1, "日程应已写入默认日历");
         assert_eq!(series[0].summary, "项目评审会议");
-        assert_eq!(
-            series[0].source,
-            me_core::calendar::CalendarSource::Ai,
-            "来源应标记为 AI 创建"
-        );
+        assert_eq!(series[0].source, CalendarSource::Ai, "来源应标记为 AI 创建");
         let event = h
             .store
             .writable()
@@ -797,40 +501,23 @@ mod tests {
             "{description}"
         );
         assert_eq!(event.reminders, vec![15]);
-        let resolved = h
-            .store
-            .writable()
-            .get_mail_proposal(proposal_id)
-            .unwrap()
-            .unwrap();
+        let resolved = h.store.writable().get_mail_proposal(id).unwrap().unwrap();
         assert_eq!(resolved.status, MailProposalStatus::Accepted);
-        let pending = h
-            .store
-            .read_only()
-            .list_pending_mail_proposals_readonly(20)
-            .unwrap();
-        assert!(pending.is_empty());
     }
 
     #[tokio::test]
     async fn dismissing_proposal_does_not_touch_calendar() {
-        let mut h = harness(EVENT_REPLY);
+        let mut h = harness();
         let now = now_unix();
-        let id = seed_mail(&h.store, now, true);
-        h.service.handle_set_ai_mail_assistant(true).await;
-        h.service
-            .analyze_mail_for_assistant(id)
-            .await
-            .expect("analyze");
-        let pending = h
-            .store
-            .read_only()
-            .list_pending_mail_proposals_readonly(20)
-            .unwrap();
-        let proposal_id = pending[0].id;
-        let _ = drain(&mut h.events);
+        let message = seed_mail(&h.store, now);
+        let start = now + 86_400;
+        let id = insert_proposal(
+            &h.store,
+            message,
+            add_action("项目评审会议", start, start + 3600),
+        );
 
-        h.service.handle_dismiss_mail_proposal(proposal_id).await;
+        h.service.handle_dismiss_mail_proposal(id).await;
 
         let events = drain(&mut h.events);
         assert!(events.iter().any(|event| matches!(
@@ -840,99 +527,215 @@ mod tests {
                 ..
             }
         )));
-        let resolved = h
-            .store
-            .writable()
-            .get_mail_proposal(proposal_id)
-            .unwrap()
-            .unwrap();
+        let resolved = h.store.writable().get_mail_proposal(id).unwrap().unwrap();
         assert_eq!(resolved.status, MailProposalStatus::Dismissed);
         let calendar = h.store.writable().ensure_default_calendar().unwrap();
-        let series = h
-            .store
-            .writable()
-            .list_series_in_range(&[calendar.id], 0, 10_000_000_000, 20)
-            .unwrap();
-        assert!(series.is_empty(), "忽略不应写入任何日程");
-    }
-
-    #[tokio::test]
-    async fn none_reply_records_scan_without_proposal() {
-        let mut h = harness(r#"{"action":"none"}"#);
-        let now = now_unix();
-        let id = seed_mail(&h.store, now, true);
-        h.service.handle_set_ai_mail_assistant(true).await;
-        h.service
-            .analyze_mail_for_assistant(id)
-            .await
-            .expect("analyze");
-
-        assert_eq!(h.provider.calls.load(Ordering::SeqCst), 1);
-        assert!(h.store.writable().is_mail_scanned(id).unwrap());
         assert!(
             h.store
-                .read_only()
-                .list_pending_mail_proposals_readonly(20)
+                .writable()
+                .list_series_in_range(&[calendar.id], 0, 10_000_000_000, 20)
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[tokio::test]
+    async fn accepting_update_proposal_modifies_event_and_keeps_rrule_and_reminders() {
+        let mut h = harness();
+        let now = now_unix();
+        let message = seed_mail(&h.store, now);
+        let start = now + 86_400;
+        let event = seed_event(
+            &h.store,
+            "周会",
+            start,
+            start + 3600,
+            Some("FREQ=WEEKLY;COUNT=4"),
+            vec![30, 60],
+        );
+        let action = MailProposalAction::CalendarUpdate(CalendarUpdateProposal {
+            event_id: event.id,
+            title: "周会（改期）".into(),
+            start_utc: start + 3600,
+            end_utc: start + 7200,
+            all_day: false,
+            location: Some("5 楼会议室".into()),
+            description: Some("改到 5 楼".into()),
+            original_title: event.summary.clone(),
+            original_start_utc: event.start_utc,
+            original_end_utc: event.end_utc,
+            original_all_day: event.all_day,
+            original_location: event.location.clone(),
+            original_description: event.description.clone(),
+        });
+        let id = insert_proposal(&h.store, message, action);
+        let _ = drain(&mut h.events);
+
+        h.service.handle_accept_mail_proposal(id).await;
+
         let events = drain(&mut h.events);
         assert!(
-            !events
+            events
                 .iter()
-                .any(|event| matches!(event, Event::MailProposalsChanged))
+                .any(|event| matches!(event, Event::MailProposalResolved { accepted: true, .. }))
         );
+        let updated = h.store.writable().get_event(event.id).unwrap().unwrap();
+        assert_eq!(updated.summary, "周会（改期）");
+        assert_eq!(updated.start_utc, start + 3600);
+        assert_eq!(updated.end_utc, start + 7200);
+        assert_eq!(updated.location.as_deref(), Some("5 楼会议室"));
+        assert_eq!(updated.description.as_deref(), Some("改到 5 楼"));
+        assert_eq!(updated.rrule.as_deref(), Some("FREQ=WEEKLY;COUNT=4"));
+        assert_eq!(updated.reminders, vec![30, 60]);
+        let resolved = h.store.writable().get_mail_proposal(id).unwrap().unwrap();
+        assert_eq!(resolved.status, MailProposalStatus::Accepted);
     }
 
     #[tokio::test]
-    async fn enabling_assistant_sweeps_recent_cached_mail() {
-        let h = harness(EVENT_REPLY);
+    async fn accepting_delete_proposal_soft_deletes_event() {
+        let mut h = harness();
         let now = now_unix();
-        let id = seed_mail(&h.store, now, true);
+        let message = seed_mail(&h.store, now);
+        let start = now + 86_400;
+        let event = seed_event(&h.store, "到闻凝家", start, start + 3600, None, vec![15]);
+        let action = MailProposalAction::CalendarDelete(CalendarDeleteProposal {
+            event_id: event.id,
+            target_title: event.summary.clone(),
+            target_start_utc: event.start_utc,
+            target_end_utc: event.end_utc,
+            target_all_day: event.all_day,
+            target_location: event.location.clone(),
+            target_description: event.description.clone(),
+        });
+        let id = insert_proposal(&h.store, message, action);
+        let _ = drain(&mut h.events);
 
-        // 不显式调用 analyze：仅打开开关就应补扫开启前 1 小时宽限内的邮件。
-        h.service.handle_set_ai_mail_assistant(true).await;
+        h.service.handle_accept_mail_proposal(id).await;
 
-        assert_eq!(h.provider.calls.load(Ordering::SeqCst), 1);
-        assert!(h.store.writable().is_mail_scanned(id).unwrap());
-        let pending = h
-            .store
-            .read_only()
-            .list_pending_mail_proposals_readonly(20)
+        let resolved = h.store.writable().get_mail_proposal(id).unwrap().unwrap();
+        assert_eq!(resolved.status, MailProposalStatus::Accepted);
+        let calendar = h.store.writable().ensure_default_calendar().unwrap();
+        assert!(
+            h.store
+                .writable()
+                .list_series_in_range(&[calendar.id], 0, 10_000_000_000, 20)
+                .unwrap()
+                .is_empty(),
+            "列表里不应再出现已删日程"
+        );
+        // `get_event` 过滤了 `deleted_at`，返回 None；能 restore 回来才说明是软删除而非物理删除。
+        assert!(h.store.writable().get_event(event.id).unwrap().is_none());
+        let restored = h.store.writable().restore_event(event.id).unwrap();
+        assert_eq!(restored.summary, "到闻凝家");
+    }
+
+    #[tokio::test]
+    async fn snapshot_conflict_dismisses_update_without_overwriting() {
+        let h = harness();
+        let now = now_unix();
+        let message = seed_mail(&h.store, now);
+        let start = now + 86_400;
+        let event = seed_event(&h.store, "周会", start, start + 3600, None, vec![15]);
+        let action = MailProposalAction::CalendarUpdate(CalendarUpdateProposal {
+            event_id: event.id,
+            title: "周会（改期）".into(),
+            start_utc: start + 3600,
+            end_utc: start + 7200,
+            all_day: false,
+            location: event.location.clone(),
+            description: event.description.clone(),
+            original_title: event.summary.clone(),
+            original_start_utc: event.start_utc,
+            original_end_utc: event.end_utc,
+            original_all_day: event.all_day,
+            original_location: event.location.clone(),
+            original_description: event.description.clone(),
+        });
+        let id = insert_proposal(&h.store, message, action);
+
+        // 用户手动改了标题 → 快照不一致。
+        let draft = CalendarEventDraft {
+            calendar_id: event.calendar_id,
+            summary: "用户手动改过".into(),
+            description: event.description.clone(),
+            location: event.location.clone(),
+            start_utc: event.start_utc,
+            end_utc: event.end_utc,
+            all_day: event.all_day,
+            timezone: None,
+            rrule: None,
+            exdates: Vec::new(),
+            reminders: event.reminders.clone(),
+        };
+        h.store
+            .writable()
+            .update_event(event.id, &draft, None)
             .unwrap();
-        assert_eq!(pending.len(), 1, "启用时应立刻生成待确认提议");
+
+        h.service.handle_accept_mail_proposal(id).await;
+
+        let current = h.store.writable().get_event(event.id).unwrap().unwrap();
+        assert_eq!(current.summary, "用户手动改过", "不应覆盖用户的手动修改");
+        assert_eq!(current.start_utc, start, "时间不应被改");
+        let resolved = h.store.writable().get_mail_proposal(id).unwrap().unwrap();
+        assert_eq!(resolved.status, MailProposalStatus::Dismissed);
     }
 
     #[tokio::test]
-    async fn enabling_assistant_does_not_sweep_old_mail() {
-        let h = harness(EVENT_REPLY);
-        let old = now_unix() - MAIL_ASSISTANT_SINCE_GRACE_SECS - 600;
-        let _ = seed_mail(&h.store, old, true);
-
-        h.service.handle_set_ai_mail_assistant(true).await;
-
-        assert_eq!(h.provider.calls.load(Ordering::SeqCst), 0);
-    }
-
-    #[tokio::test]
-    async fn skips_mail_outside_inbox_or_before_enable_window() {
-        let h = harness(EVENT_REPLY);
+    async fn in_progress_event_can_still_be_updated() {
+        let h = harness();
         let now = now_unix();
-        // 归档文件夹：不分析。
-        let archived = seed_mail(&h.store, now, false);
-        h.service.handle_set_ai_mail_assistant(true).await;
-        h.service
-            .analyze_mail_for_assistant(archived)
-            .await
-            .expect("archived");
-        // 开关关闭：不分析。
-        h.service.handle_set_ai_mail_assistant(false).await;
-        let inbox = seed_mail(&h.store, now, true);
-        h.service
-            .analyze_mail_for_assistant(inbox)
-            .await
-            .expect("off");
-        assert_eq!(h.provider.calls.load(Ordering::SeqCst), 0);
-        assert!(!h.store.writable().is_mail_scanned(inbox).unwrap());
+        let message = seed_mail(&h.store, now);
+        // 进行中：开始已过 30 分钟，结束还有 30 分钟。
+        let start = now - 1800;
+        let end = now + 1800;
+        let event = seed_event(&h.store, "评审会", start, end, None, vec![15]);
+        let action = MailProposalAction::CalendarUpdate(CalendarUpdateProposal {
+            event_id: event.id,
+            title: "评审会（延长）".into(),
+            start_utc: start,
+            end_utc: end + 3600,
+            all_day: false,
+            location: event.location.clone(),
+            description: event.description.clone(),
+            original_title: event.summary.clone(),
+            original_start_utc: event.start_utc,
+            original_end_utc: event.end_utc,
+            original_all_day: event.all_day,
+            original_location: event.location.clone(),
+            original_description: event.description.clone(),
+        });
+        let id = insert_proposal(&h.store, message, action);
+
+        h.service.handle_accept_mail_proposal(id).await;
+
+        let updated = h.store.writable().get_event(event.id).unwrap().unwrap();
+        assert_eq!(updated.summary, "评审会（延长）");
+        assert_eq!(updated.end_utc, end + 3600);
+        let resolved = h.store.writable().get_mail_proposal(id).unwrap().unwrap();
+        assert_eq!(resolved.status, MailProposalStatus::Accepted);
+    }
+
+    #[tokio::test]
+    async fn missing_target_event_dismisses_update() {
+        let h = harness();
+        let now = now_unix();
+        let message = seed_mail(&h.store, now);
+        let start = now + 86_400;
+        let action = MailProposalAction::CalendarDelete(CalendarDeleteProposal {
+            event_id: CalendarEventId(9999),
+            target_title: "不存在".into(),
+            target_start_utc: start,
+            target_end_utc: start + 3600,
+            target_all_day: false,
+            target_location: None,
+            target_description: None,
+        });
+        let id = insert_proposal(&h.store, message, action);
+
+        h.service.handle_accept_mail_proposal(id).await;
+
+        let resolved = h.store.writable().get_mail_proposal(id).unwrap().unwrap();
+        assert_eq!(resolved.status, MailProposalStatus::Dismissed);
     }
 }

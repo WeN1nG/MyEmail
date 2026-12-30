@@ -87,7 +87,10 @@ fn v9_db_upgrades_to_v10_with_two_tables() {
     }
 
     let store = Store::open(dir.path()).expect("upgrade to v10");
-    assert_eq!(store.writable().schema_version().unwrap(), 10);
+    assert_eq!(
+        store.writable().schema_version().unwrap(),
+        me_core::SCHEMA_VERSION
+    );
     let conn = Connection::open(dir.path().join("myemail.db")).expect("open");
     for name in V10_OBJECTS {
         assert!(exists(&conn, name), "迁移后应当存在 {name}");

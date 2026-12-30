@@ -62,6 +62,11 @@ pub enum Command {
         ids: Vec<MessageId>,
         flags: FlagOp,
     },
+    /// 把指定文件夹里的**全部**邮件标为已读：本地立即生效，
+    /// 并写入 `pending_flags` 推送到服务器（真已读）。
+    MarkAllRead {
+        folders: Vec<FolderId>,
+    },
     MoveToTrash(Vec<MessageId>),
     EmptyTrash(FolderId),
 
@@ -348,6 +353,13 @@ pub enum Command {
     SetAiMailAssistant {
         enabled: bool,
     },
+    /// 智能分析提示（新邮件总结钩子）总开关。
+    ///
+    /// 关闭立即清空待总结队列、丢弃在途结果；从关到开时后端重置
+    /// `ai_smart_summary_since = now` 并补扫最近的收件箱未读邮件。
+    SetAiSmartSummary {
+        enabled: bool,
+    },
     /// 用户确认 AI 的邮件提议（例如「添加日程」）：由后端代为写入并关闭提议。
     AcceptMailProposal {
         id: crate::mail_assistant::MailProposalId,
@@ -612,6 +624,8 @@ pub enum Event {
         daily_briefing_prompt: String,
         /// 邮件助理（新邮件 → AI 分析 → 待确认提议）是否开启；默认开启。
         ai_mail_assistant: bool,
+        /// 智能分析提示（新邮件总结钩子）总开关；默认开启。
+        ai_smart_summary: bool,
         /// 各类系统通知的开关（v0.5）。缺失的类别按**开**处理。
         notification_prefs: crate::notify::NotificationPrefs,
         /// 知识库设置快照（容量、LLM 确认、嵌入模型、转换器）。
@@ -868,6 +882,14 @@ pub enum Event {
         conversation: crate::ai::AiConversationId,
         message: crate::ai::AiMessageId,
         trimmed_turns: u32,
+    },
+    /// 智能分析提示的摘要已生成（新邮件总结钩子，**不写入任何会话**）。
+    ///
+    /// 关键事件（非进展事件）；界面收到后只交给系统通知 `dispatch`，
+    /// 摘要正文不落库、不进日志。`title` 形如「智能分析提示（N 封新邮件）」。
+    AiSummaryReady {
+        title: String,
+        body: String,
     },
     /// 工具开始执行。**带动机**：界面在工具跑着的时候就要能显示「为什么调它」，
     /// 不能等 `Completed` 才有——那时已经做完了。
@@ -1289,6 +1311,36 @@ mod tests {
             _ => panic!("wrong command variant"),
         }
 
+        let command = Command::MarkAllRead {
+            folders: vec![FolderId(3)],
+        };
+        let json = serde_json::to_string(&command).expect("serialize command");
+        let back: Command = serde_json::from_str(&json).expect("deserialize command");
+        match back {
+            Command::MarkAllRead { folders } => assert_eq!(folders, vec![FolderId(3)]),
+            _ => panic!("wrong command variant"),
+        }
+
+        let command = Command::SetAiSmartSummary { enabled: true };
+        let json = serde_json::to_string(&command).expect("serialize command");
+        let back: Command = serde_json::from_str(&json).expect("deserialize command");
+        assert!(matches!(back, Command::SetAiSmartSummary { enabled: true }));
+
+        let event = Event::AiSummaryReady {
+            title: "智能分析提示（2 封新邮件）".into(),
+            body: "摘要".into(),
+        };
+        let json = serde_json::to_string(&event).expect("serialize event");
+        let back: Event = serde_json::from_str(&json).expect("deserialize event");
+        match back {
+            Event::AiSummaryReady { title, body } => {
+                assert_eq!(title, "智能分析提示（2 封新邮件）");
+                assert_eq!(body, "摘要");
+            }
+            _ => panic!("wrong event variant"),
+        }
+        assert!(!event.is_progress(), "AiSummaryReady 必须是关键事件");
+
         let event = Event::IndexProgress {
             account: AccountId(1),
             indexed: 3,
@@ -1375,6 +1427,7 @@ mod tests {
             music_order: MusicOrder::Shuffle,
             daily_briefing_prompt: String::new(),
             ai_mail_assistant: false,
+            ai_smart_summary: true,
             notification_prefs: crate::notify::NotificationPrefs::default(),
             knowledge: crate::knowledge::KnowledgeSettings::default(),
         };

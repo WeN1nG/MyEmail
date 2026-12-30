@@ -16,8 +16,6 @@ use serde::{Deserialize, Serialize};
 /// 但漏了 `ALL` 只是设置页少一个开关——所以 `ALL` 直接列全。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum NotificationKind {
-    /// 同步拉到新的未读邮件（收件箱）。
-    NewMail,
     /// 连续多次同步失败。
     SyncFailed,
     /// AI 回复完成。
@@ -26,36 +24,41 @@ pub enum NotificationKind {
     KnowledgeIndexed,
     /// 外置嵌入模型下载完成（批 7 接上）。
     EmbedModelReady,
+    /// 智能分析提示：新邮件总结钩子产出的摘要（只弹系统通知，不落库）。
+    ///
+    /// **不进 `WIRED`**：设置页「通知」区不单独摆开关，总开关在 AI 区
+    /// （`meta.ai_smart_summary`）；`notify_smart_summary` 缺省为开。
+    SmartSummary,
 }
 
 impl NotificationKind {
-    /// 设置页的展示顺序。**前三个已接线**，后两个等对应批次接上；
+    /// 设置页的展示顺序。**前两个已接线**，中间两个等对应批次接上；
     /// 先列进枚举是为了让 `meta` 键与序列化格式早定，免得将来改格式。
+    ///
+    /// 旧的 `NewMail`（新邮件）已移除：新邮件到达改由「智能分析提示」总结后
+    /// 统一弹通知，不再单独发一条「新邮件」提醒。
     pub const ALL: [NotificationKind; 5] = [
-        NotificationKind::NewMail,
         NotificationKind::SyncFailed,
         NotificationKind::AiReply,
         NotificationKind::KnowledgeIndexed,
         NotificationKind::EmbedModelReady,
+        NotificationKind::SmartSummary,
     ];
 
     /// **已经有触发点**、可以出现在设置页的类别。
     ///
     /// 与 `ALL` 分开是为了不骗人：知识库两条要等批 4 / 批 7 接上，
     /// 现在就摆一个勾选框，勾了也不会发生任何事。那边接管线时把它们加进来。
-    pub const WIRED: [NotificationKind; 3] = [
-        NotificationKind::NewMail,
-        NotificationKind::SyncFailed,
-        NotificationKind::AiReply,
-    ];
+    pub const WIRED: [NotificationKind; 2] =
+        [NotificationKind::SyncFailed, NotificationKind::AiReply];
 
     pub fn as_str(self) -> &'static str {
         match self {
-            NotificationKind::NewMail => "new_mail",
             NotificationKind::SyncFailed => "sync_failed",
             NotificationKind::AiReply => "ai_reply",
             NotificationKind::KnowledgeIndexed => "knowledge_indexed",
             NotificationKind::EmbedModelReady => "embed_model_ready",
+            NotificationKind::SmartSummary => "smart_summary",
         }
     }
 
@@ -67,11 +70,11 @@ impl NotificationKind {
 
     pub fn label(self) -> &'static str {
         match self {
-            NotificationKind::NewMail => "新邮件",
             NotificationKind::SyncFailed => "同步失败",
             NotificationKind::AiReply => "AI 回复完成",
             NotificationKind::KnowledgeIndexed => "知识库索引完成",
             NotificationKind::EmbedModelReady => "嵌入模型下载完成",
+            NotificationKind::SmartSummary => "智能分析提示",
         }
     }
 }
@@ -127,37 +130,54 @@ mod tests {
     #[test]
     fn set_off_then_on_round_trips() {
         let mut prefs = NotificationPrefs::default();
-        prefs.set(NotificationKind::NewMail, false);
-        assert!(!prefs.is_on(NotificationKind::NewMail));
+        prefs.set(NotificationKind::SyncFailed, false);
+        assert!(!prefs.is_on(NotificationKind::SyncFailed));
+        assert!(prefs.is_on(NotificationKind::AiReply));
+        prefs.set(NotificationKind::SyncFailed, true);
         assert!(prefs.is_on(NotificationKind::SyncFailed));
-        prefs.set(NotificationKind::NewMail, true);
-        assert!(prefs.is_on(NotificationKind::NewMail));
         // 重复关同一个类别不能把表撑出多份。
-        prefs.set(NotificationKind::NewMail, false);
-        prefs.set(NotificationKind::NewMail, false);
+        prefs.set(NotificationKind::SyncFailed, false);
+        prefs.set(NotificationKind::SyncFailed, false);
         assert_eq!(prefs.off.len(), 1);
     }
 
     #[test]
     fn meta_values_only_turn_things_off_explicitly() {
         let prefs = NotificationPrefs::from_meta(&[
-            (NotificationKind::NewMail, Some("0".to_string())),
-            (NotificationKind::SyncFailed, Some("true".to_string())),
-            (NotificationKind::AiReply, None),
+            (NotificationKind::SyncFailed, Some("0".to_string())),
+            (NotificationKind::AiReply, Some("true".to_string())),
+            (NotificationKind::SmartSummary, None),
         ]);
-        assert!(!prefs.is_on(NotificationKind::NewMail));
-        assert!(prefs.is_on(NotificationKind::SyncFailed));
-        assert!(prefs.is_on(NotificationKind::AiReply), "缺失按默认开");
+        assert!(!prefs.is_on(NotificationKind::SyncFailed));
+        assert!(prefs.is_on(NotificationKind::AiReply));
+        assert!(prefs.is_on(NotificationKind::SmartSummary), "缺失按默认开");
     }
 
     #[test]
     fn meta_key_is_stable() {
         // 持久化格式：改这里等于丢掉用户已有的开关。
-        assert_eq!(NotificationKind::NewMail.meta_key(), "notify_new_mail");
+        assert_eq!(
+            NotificationKind::SyncFailed.meta_key(),
+            "notify_sync_failed"
+        );
         assert_eq!(
             NotificationKind::EmbedModelReady.meta_key(),
             "notify_embed_model_ready"
         );
+        assert_eq!(
+            NotificationKind::SmartSummary.meta_key(),
+            "notify_smart_summary"
+        );
+        assert_eq!(NotificationKind::SmartSummary.label(), "智能分析提示");
+    }
+
+    #[test]
+    fn smart_summary_is_in_all_but_not_wired() {
+        // 总开关在 AI 区，设置页「通知」区不重复摆这个类别。
+        assert_eq!(NotificationKind::ALL.len(), 5);
+        assert!(NotificationKind::ALL.contains(&NotificationKind::SmartSummary));
+        assert_eq!(NotificationKind::WIRED.len(), 2);
+        assert!(!NotificationKind::WIRED.contains(&NotificationKind::SmartSummary));
     }
 
     #[test]

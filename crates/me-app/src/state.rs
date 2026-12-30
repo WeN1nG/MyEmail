@@ -371,6 +371,8 @@ pub struct UiState {
     pub daily_briefing_prompt: String,
     /// 邮件助理是否开启（设置页回显；真相在 `meta.ai_mail_assistant`）。
     pub ai_mail_assistant: bool,
+    /// 智能分析提示（新邮件总结钩子）总开关（设置页回显；真相在 `meta.ai_smart_summary`）。
+    pub ai_smart_summary: bool,
     /// 系统通知的类别开关（v0.5）。默认全开，缺失类别按开处理。
     pub notification_prefs: me_core::NotificationPrefs,
     /// 简报提示词的编辑草稿（弹窗打开时从上一行复制）。
@@ -511,6 +513,7 @@ impl Default for UiState {
             attachment_dir: None,
             daily_briefing_prompt: String::new(),
             ai_mail_assistant: true,
+            ai_smart_summary: true,
             notification_prefs: me_core::NotificationPrefs::default(),
             daily_briefing_draft: String::new(),
             disk_low: false,

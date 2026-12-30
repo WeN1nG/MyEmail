@@ -125,8 +125,8 @@ where
                     match self.fetch_body_job(&mut session, job, &paths).await {
                         Ok(()) => {
                             indexed = indexed.saturating_add(1);
-                            // 旁路：正文就绪后让邮件助理判断有没有值得用户确认的事项。
-                            self.queue_mail_assistant(job.message);
+                            // 邮件 AI 分析入口 B：正文就绪（主批或晚到批）。
+                            self.note_mail_ai_body_ready(job.message);
                             if throttle.tick() {
                                 self.emit(Event::IndexProgress {
                                     account: account_id,
@@ -309,8 +309,8 @@ where
                 } else {
                     (None, Vec::new())
                 };
-                // 正文之前就缓存好了（例如助理关闭时补全的）：打开邮件也给助理一次机会。
-                self.queue_mail_assistant(id);
+                // 邮件 AI 分析入口 B：打开邮件时正文已缓存（晚到批，由 flush 查库过滤）。
+                self.note_mail_ai_body_ready(id);
                 self.emit(Event::MessageBodyLoaded {
                     id,
                     body: MessageBody {
@@ -339,8 +339,8 @@ where
 
         match self.fetch_and_cache_body(&message, uid, &paths).await {
             Ok(()) => {
-                // 后台补全关闭时，用户打开邮件也会缓存正文：同样给助理一次机会。
-                self.queue_mail_assistant(message.id);
+                // 邮件 AI 分析入口 B：现下正文后同样通知（晚到批）。
+                self.note_mail_ai_body_ready(message.id);
             }
             Err(err) => {
                 self.emit(Event::Error {

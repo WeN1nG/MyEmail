@@ -83,7 +83,10 @@ pub fn show(
             ui.label(RichText::new("邮件助理").strong());
             let mut on = state.ai_mail_assistant;
             if ui
-                .checkbox(&mut on, "开启邮件助理（AI 阅读新邮件并提议待办）")
+                .checkbox(
+                    &mut on,
+                    "开启邮件助理（AI 阅读新邮件并提议日程新增 / 修改 / 删除）",
+                )
                 .changed()
             {
                 state.ai_mail_assistant = on;
@@ -91,42 +94,81 @@ pub fn show(
             }
             ui.label(
                 RichText::new(
-                    "默认开启。开启后，新到收件箱的邮件会发给你配置的模型，判断有没有值得办的事\
-                     （例如会议邀请 → 添加日程）。AI 只提出建议，必须你在弹窗里点「添加到日程」\
-                     才会写入日历。每封新邮件会产生一次模型调用费用；关闭后不再分析新邮件。",
+                    "默认开启。开启后，新到收件箱的邮件会发给你配置的模型，判断有没有值得办的日程\
+                     （例如会议邀请 → 添加日程、改期邮件 → 修改日程、取消邮件 → 删除日程）。\
+                     AI 只提出建议，必须你在弹窗里点确认后才会写入日历。\
+                     与「智能分析提示」同时开启时共用同一次模型分析，不会重复调用；\
+                     每批新邮件会产生一次模型调用费用；关闭后不再分析新邮件。",
                 )
                 .small()
                 .color(Color32::GRAY),
             );
             if on {
-                let active = state
-                    .ai
-                    .active_model
-                    .as_deref()
-                    .and_then(|id| state.ai.model_by_id(id))
-                    .or_else(|| state.ai.models.first());
-                let acked = match active.map(|model| model.kind) {
-                    Some(me_core::ai::AiProviderKind::Anthropic) => state.ai.privacy_ack_anthropic,
-                    Some(me_core::ai::AiProviderKind::OpenAiCompatible) => {
-                        state.ai.privacy_ack_openai
+                match ai_model_blocker(state) {
+                    Some(AiModelBlocker::NoModel) => {
+                        ui.label(
+                            RichText::new("还没有配置模型：请先在上方「AI 服务」里添加模型并确认隐私说明。")
+                                .small()
+                                .color(Color32::from_rgb(220, 130, 130)),
+                        );
                     }
-                    None => false,
-                };
-                if state.ai.models.is_empty() {
-                    ui.label(
-                        RichText::new("还没有配置模型：请先在上方「AI 服务」里添加模型并确认隐私说明。")
+                    Some(AiModelBlocker::NoPrivacyAck) => {
+                        ui.label(
+                            RichText::new(
+                                "当前模型所属协议还没有确认隐私说明：请先在上方「AI 服务」里确认，\
+                                 否则新邮件不会被分析。",
+                            )
                             .small()
                             .color(Color32::from_rgb(220, 130, 130)),
-                    );
-                } else if !acked {
-                    ui.label(
-                        RichText::new(
-                            "当前模型所属协议还没有确认隐私说明：请先在上方「AI 服务」里确认，\
-                             否则新邮件不会被分析。",
-                        )
-                        .small()
-                        .color(Color32::from_rgb(220, 130, 130)),
-                    );
+                        );
+                    }
+                    None => {}
+                }
+            }
+        });
+
+        ui.add_space(8.0);
+        egui::Frame::group(ui.style()).show(ui, |ui| {
+            ui.label(RichText::new("智能分析提示").strong());
+            let mut on = state.ai_smart_summary;
+            if ui
+                .checkbox(&mut on, "开启智能分析提示（新邮件到达时由 AI 总结并弹出系统通知）")
+                .changed()
+            {
+                state.ai_smart_summary = on;
+                commands.push(Command::SetAiSmartSummary { enabled: on });
+            }
+            ui.label(
+                RichText::new(
+                    "默认开启。新到收件箱的邮件会在正文缓存后合并成一次模型调用并弹系统通知\
+                     （只弹通知、不写入 AI 会话、不保存总结内容）。与「邮件助理」同时开启时\
+                     共用同一次模型分析，不会重复调用。每批新邮件会产生一次模型调用费用；\
+                     窗口在前台时不弹系统通知；需保持「后台补全正文」开启（否则仅在你打开邮件缓存\
+                     正文后才会总结）；关闭后不再总结。",
+                )
+                .small()
+                .color(Color32::GRAY),
+            );
+            if on {
+                match ai_model_blocker(state) {
+                    Some(AiModelBlocker::NoModel) => {
+                        ui.label(
+                            RichText::new("还没有配置模型：请先在上方「AI 服务」里添加模型并确认隐私说明。")
+                                .small()
+                                .color(Color32::from_rgb(220, 130, 130)),
+                        );
+                    }
+                    Some(AiModelBlocker::NoPrivacyAck) => {
+                        ui.label(
+                            RichText::new(
+                                "当前模型所属协议还没有确认隐私说明：请先在上方「AI 服务」里确认，\
+                                 否则新邮件不会被总结。",
+                            )
+                            .small()
+                            .color(Color32::from_rgb(220, 130, 130)),
+                        );
+                    }
+                    None => {}
                 }
             }
         });
@@ -161,7 +203,7 @@ pub fn show(
             ui.label(
                 RichText::new(
                     "系统通知只在应用不在前台时发（前台有应用内提示）。同类通知有冷却：\
-                     新邮件 5 分钟、同步失败 30 分钟，避免同步多个文件夹时连弹。\
+                     同步失败 30 分钟，避免同步多个账户时连弹。\
                      点击通知不会跳转。",
                 )
                 .small()
@@ -669,6 +711,38 @@ fn capacity_label(capacity: u32) -> String {
     }
 }
 
+/// 后台 AI 功能（邮件助理 / 智能分析提示）的模型前置条件。
+enum AiModelBlocker {
+    /// 一个模型档案都没有。
+    NoModel,
+    /// 当前激活模型所属协议还没确认隐私说明。
+    NoPrivacyAck,
+}
+
+/// 当前激活模型是否可用于后台 AI 功能：`None` = 可用。
+///
+/// 邮件助理与智能分析提示共用同一套判定与红字提示，避免两处口径漂移。
+fn ai_model_blocker(state: &UiState) -> Option<AiModelBlocker> {
+    let active = state
+        .ai
+        .active_model
+        .as_deref()
+        .and_then(|id| state.ai.model_by_id(id))
+        .or_else(|| state.ai.models.first());
+    let acked = match active.map(|model| model.kind) {
+        Some(me_core::ai::AiProviderKind::Anthropic) => state.ai.privacy_ack_anthropic,
+        Some(me_core::ai::AiProviderKind::OpenAiCompatible) => state.ai.privacy_ack_openai,
+        None => false,
+    };
+    if state.ai.models.is_empty() {
+        Some(AiModelBlocker::NoModel)
+    } else if !acked {
+        Some(AiModelBlocker::NoPrivacyAck)
+    } else {
+        None
+    }
+}
+
 /// 转换器探测结果的中文名。
 fn converter_label(converter: Option<&str>) -> &'static str {
     match converter {
@@ -765,6 +839,67 @@ mod tests {
         );
         state.daily_briefing_prompt = "  看邮件  ".to_string();
         assert_eq!(daily_briefing_text(&state), "看邮件", "首尾空白要去掉");
+    }
+
+    #[test]
+    fn settings_page_shows_smart_summary_switch_and_model_warning() {
+        let mut state = UiState::default();
+        let texts = settings_texts(&mut state);
+        let joined = texts.join("\n");
+        assert!(
+            joined.contains("智能分析提示"),
+            "设置页要有「智能分析提示」分组：{joined}"
+        );
+        assert!(
+            joined.contains("开启智能分析提示"),
+            "要有开关文案：{joined}"
+        );
+        assert!(
+            joined.contains("只弹通知、不写入 AI 会话"),
+            "要说明只弹通知不写会话：{joined}"
+        );
+        assert!(
+            joined.contains("还没有配置模型"),
+            "缺模型时要显示红字提示：{joined}"
+        );
+
+        // 有模型但所属协议未确认隐私：显示「不会被总结」的提示。
+        let mut unacked = UiState::default();
+        unacked.ai.models = vec![me_core::ai::AiModel::preset(
+            me_core::ai::AiProviderKind::Anthropic,
+            "m1".into(),
+            "测试模型".into(),
+        )];
+        unacked.ai.privacy_ack_anthropic = false;
+        let texts = settings_texts(&mut unacked);
+        let joined = texts.join("\n");
+        assert!(
+            joined.contains("新邮件不会被总结"),
+            "未确认隐私时要显示红字提示：{joined}"
+        );
+        assert!(
+            !joined.contains("还没有配置模型"),
+            "有模型时不该再说缺模型：{joined}"
+        );
+    }
+
+    #[test]
+    fn settings_page_describes_assistant_actions_and_shared_call() {
+        let mut state = UiState::default();
+        let texts = settings_texts(&mut state);
+        let joined = texts.join("\n");
+        assert!(
+            joined.contains("日程新增 / 修改 / 删除"),
+            "邮件助理开关要说明三种日程动作：{joined}"
+        );
+        assert!(
+            joined.contains("共用同一次模型分析"),
+            "要说明与智能分析提示共用一次调用：{joined}"
+        );
+        assert!(
+            joined.contains("必须你在弹窗里点确认后才会写入日历"),
+            "要强调 AI 只提议、需确认：{joined}"
+        );
     }
 
     #[test]

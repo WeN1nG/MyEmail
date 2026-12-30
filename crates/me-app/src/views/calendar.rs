@@ -1329,6 +1329,30 @@ mod tests {
     }
 
     #[test]
+    fn all_day_event_parsed_from_model_date_covers_single_day() {
+        // 回归：AI 解析出的全天日期若按 UTC 零点存，东八区会变成 08:00 → 次日 08:00，
+        // 日历会把它同时画在当天与次日（「明天」的日程连「后天」也显示）。
+        let day = NaiveDate::from_ymd_opt(2026, 12, 31).unwrap();
+        let start = me_core::calendar::parse_datetime_input("2026-12-31", true).unwrap();
+        let end = me_core::calendar::parse_datetime_input("2027-01-01", true).unwrap();
+        assert_eq!(start, day_start_utc(day));
+        assert_eq!(end, day_start_utc(day + ChrDuration::days(1)));
+        let occ = OccurrenceView {
+            event: CalendarEventId(1),
+            calendar: CalendarId(1),
+            summary: "去闻凝家".into(),
+            start_utc: start,
+            end_utc: end,
+            all_day: true,
+            recurring: false,
+            source: CalendarSource::Local,
+        };
+        assert!(occurs_on(&occ, day));
+        assert!(!occurs_on(&occ, day + ChrDuration::days(1)));
+        assert!(!occurs_on(&occ, day - ChrDuration::days(1)));
+    }
+
+    #[test]
     fn multi_day_event_covers_each_day() {
         let day = NaiveDate::from_ymd_opt(2026, 11, 3).unwrap();
         let occ = OccurrenceView {

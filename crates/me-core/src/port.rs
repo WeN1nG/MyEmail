@@ -363,6 +363,16 @@ pub trait MessageRepo {
 
     fn get_message(&self, id: MessageId) -> Result<Option<MessageSummary>, CoreError>;
 
+    /// 智能分析提示的补扫候选：收件箱 + 未读 + 正文已缓存 + 日期在窗口内，
+    /// 排除 `exclude`（已总结的 `MessageId.0`）。按日期倒序，最多 `limit` 条。
+    fn list_smart_summary_candidates(
+        &self,
+        min_date: i64,
+        max_date: i64,
+        exclude: &[i64],
+        limit: u32,
+    ) -> Result<Vec<MessageId>, CoreError>;
+
     /// 查找头部文本或附件名中含 U+FFFD 的邮件：旧版本按 UTF-8 解码 GBK/GB18030 等
     /// 非 UTF-8 邮件后留下的替换字符。用于启动时从原始邮件修复。
     fn messages_with_broken_headers(&self, limit: u32) -> Result<Vec<MessageSummary>, CoreError>;
@@ -643,6 +653,12 @@ pub trait PendingRepo {
     /// 合并写入目标态（`UPSERT`，不累加）。
     fn enqueue_flags(&self, message: MessageId, target: Flags) -> Result<(), CoreError>;
     fn pending_flags(&self, limit: u32) -> Result<Vec<(MessageId, Flags, u32)>, CoreError>;
+    /// 只取某个账户的待同步标志——避免别的账户占满全局窗口导致本账户标志一直推不上去。
+    fn pending_flags_for_account(
+        &self,
+        account: AccountId,
+        limit: u32,
+    ) -> Result<Vec<(MessageId, Flags, u32)>, CoreError>;
     fn clear_pending_flags(&self, message: MessageId) -> Result<(), CoreError>;
     fn bump_pending_flags_attempt(&self, message: MessageId, error: &str) -> Result<(), CoreError>;
 

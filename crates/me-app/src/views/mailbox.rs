@@ -508,6 +508,12 @@ fn toolbar(state: &mut UiState, commands: &mut Vec<Command>, ui: &mut egui::Ui) 
                     folder: folder.id,
                 });
             }
+            // 当前文件夹内全部邮件标为已读，并同步到服务器。
+            if ui.small_button("全部已读").clicked() {
+                commands.push(Command::MarkAllRead {
+                    folders: vec![folder.id],
+                });
+            }
             if folder.role == me_core::FolderRole::Trash {
                 let can_expunge = true; // 服务器能力在同步侧判断；命令会在不支持时报告错误。
                 if can_expunge && ui.small_button("清空废件箱").clicked() {
@@ -534,6 +540,19 @@ fn toolbar(state: &mut UiState, commands: &mut Vec<Command>, ui: &mut egui::Ui) 
                 // 这里只重查本地库（离线可用，也不触发网络）。
                 state.messages_dirty = true;
             }
+            // 统一收件箱的「全部已读」= 所有账户收件箱都标为已读。
+            if ui.small_button("全部已读").clicked() {
+                let folders: Vec<me_core::FolderId> = state
+                    .folders
+                    .values()
+                    .flatten()
+                    .filter(|f| f.role == me_core::FolderRole::Inbox && !f.deleted_on_server)
+                    .map(|f| f.id)
+                    .collect();
+                if !folders.is_empty() {
+                    commands.push(Command::MarkAllRead { folders });
+                }
+            }
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             ui.label(
@@ -549,35 +568,48 @@ fn toolbar(state: &mut UiState, commands: &mut Vec<Command>, ui: &mut egui::Ui) 
     });
 
     ui.horizontal(|ui| {
-        let response = ui.add(
-            egui::TextEdit::singleline(&mut state.search.text)
-                .hint_text("搜索正文，或用 from: / to: / subject: / has: / is: 速记语法")
-                .desired_width(ui.available_width() - 150.0),
-        );
-        let enter = response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-        // **输入变化就重新解析**——chips 必须反映输入框当前内容，
-        // 否则用户改了 `from:` 但没回车，界面显示的还是旧条件。
-        if response.changed() {
-            state.search.sync_parsed(now_unix());
-        }
-        if ui.button("搜索").clicked() || enter {
+        // **从右往左排按钮，剩余宽度全给输入框**：
+        // 之前写死 `available_width() - 150.0`，按钮实际占宽超过 150，
+        // 最后一个按钮（「保存此搜索」/「清除」）会被挤到可见区域外。
+        let mut submit = false;
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if state.search.active && ui.small_button("清除").clicked() {
+                state.search.clear();
+                state.messages_dirty = true;
+            }
+            // 「保存此搜索」——**只在有条件时可用**（空搜索存下来没意义）。
+            let can_save = !state.search.is_empty_query();
+            if ui
+                .add_enabled(can_save, egui::Button::new("保存此搜索"))
+                .clicked()
+            {
+                state.search.show_save_search = true;
+                state.search.save_search_name.clear();
+            }
+            if ui.button("条件").clicked() {
+                state.search.show_filters = !state.search.show_filters;
+            }
+            if ui.button("搜索").clicked() {
+                submit = true;
+            }
+            let width = ui.available_width().max(1.0);
+            let response = ui.add(
+                egui::TextEdit::singleline(&mut state.search.text)
+                    .hint_text("搜索邮件相关内容")
+                    .desired_width(width),
+            );
+            let enter = response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            // **输入变化就重新解析**——chips 必须反映输入框当前内容，
+            // 否则用户改了 `from:` 但没回车，界面显示的还是旧条件。
+            if response.changed() {
+                state.search.sync_parsed(now_unix());
+            }
+            if enter {
+                submit = true;
+            }
+        });
+        if submit {
             submit_search(state, commands);
-        }
-        if ui.button("条件").clicked() {
-            state.search.show_filters = !state.search.show_filters;
-        }
-        // 「保存此搜索」——**只在有条件时可用**（空搜索存下来没意义）。
-        let can_save = !state.search.is_empty_query();
-        if ui
-            .add_enabled(can_save, egui::Button::new("保存此搜索"))
-            .clicked()
-        {
-            state.search.show_save_search = true;
-            state.search.save_search_name.clear();
-        }
-        if state.search.active && ui.small_button("清除").clicked() {
-            state.search.clear();
-            state.messages_dirty = true;
         }
     });
 
@@ -1216,8 +1248,8 @@ mod tests {
     }
 
     #[test]
-    fn search_hint_mentions_the_syntax() {
-        // 搜索框的提示文案要告诉用户支持哪些语法。
+    fn search_hint_is_short_prompt() {
+        // 搜索框的提示文案保持简短，不能挤占输入区域。
         let mut state = UiState::default();
         let texts = run_frame(|ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
@@ -1225,10 +1257,44 @@ mod tests {
             });
         });
         let joined = texts.join("\n");
-        assert!(joined.contains("from:"), "提示未提及速记语法：{joined}");
+        assert!(
+            joined.contains("搜索邮件相关内容"),
+            "提示文案不对：{joined}"
+        );
     }
 
     // --- 保存的搜索 ---
+
+    #[test]
+    fn folder_toolbar_renders_mark_all_read_button() {
+        let mut state = UiState {
+            accounts: vec![crate::state::sample_account(1, "a@example.com")],
+            selected_account: Some(me_core::AccountId(1)),
+            ..Default::default()
+        };
+        state.folders.insert(
+            me_core::AccountId(1),
+            vec![me_core::Folder {
+                id: me_core::FolderId(10),
+                account: me_core::AccountId(1),
+                name: "INBOX".into(),
+                delimiter: Some('/'),
+                role: me_core::FolderRole::Inbox,
+                uid_validity: 1,
+                last_uid: 0,
+                deleted_on_server: false,
+            }],
+        );
+        state.select_folder(me_core::FolderId(10));
+        let texts = run_frame(|ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                toolbar(&mut state, &mut Vec::new(), ui);
+            });
+        });
+        let joined = texts.join("\n");
+        assert!(joined.contains("刷新"), "缺少刷新按钮：{joined}");
+        assert!(joined.contains("全部已读"), "缺少全部已读按钮：{joined}");
+    }
 
     #[test]
     fn saved_search_button_is_disabled_without_conditions() {

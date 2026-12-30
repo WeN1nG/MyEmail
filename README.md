@@ -4,11 +4,11 @@
 
 **AI 原生的 Rust 邮件客户端**
 
-*模型负责理解，引擎负责边界与对账 · 自研 HTML 排版引擎 · 自研 SSE 解码 · 1073 个测试全绿*
+*模型负责理解，引擎负责边界与对账 · 自研 HTML 排版引擎 · 自研 SSE 解码 · 1151 个测试全绿*
 
 [![Rust](https://img.shields.io/badge/rust-1.89%2B-000?logo=rust)](https://www.rust-lang.org/)
 ![License](https://img.shields.io/badge/license-MIT-blue.svg)
-![Tests](https://img.shields.io/badge/tests-1073%20passed-2ea66f)
+![Tests](https://img.shields.io/badge/tests-1151%20passed-2ea66f)
 ![AI](https://img.shields.io/badge/AI-22%20tools%20%C2%B7%205%20phases-7c3aed)
 ![Deps](https://img.shields.io/badge/WebView-0%20%C2%B7%20JS%20engine-0-8b5cf6)
 
@@ -230,9 +230,9 @@ Governor: 全局许可 → 账户锁(两段获取,避免环等待)
 
 两套预算分开计费是必需的:IDLE 监听连接是长连接,如果不与操作连接分开,一封长邮件的同步就能把发送请求饿死。
 
-### 9. 数据可迁移:从 v1 活到 v8
+### 9. 数据可迁移:从 v1 活到 v11
 
-schema 走了 8 个版本。v4/v5 是**纯加列**,靠一个反直觉的判据保证幂等:
+schema 走了 11 个版本。v4/v5 是**纯加列**,靠一个反直觉的判据保证幂等:
 
 > **判断「某列在不在」,而不是判断「版本号到没到」。**
 
@@ -243,6 +243,8 @@ v6 换了个判据:它是**纯索引调整**,幂等靠「先 DROP 再 CREATE」�
 v7 是**同一次迁移里加表又加列**:两张新表用 `CREATE TABLE IF NOT EXISTS` 天然幂等,两列(`in_reply_to` / `"references"`)走 `pragma_table_info` 判列。`references` 是 SQLite 保留关键字,DDL 与所有 SQL 里都得写成 `"references"`——这类细节在新建库与升级库两条路径上必须同时正确,所以它被写进了迁移测试。
 
 v8 只给 AI 消息加一列(`thinking`,存分段思考)。`ai_messages` 上有 `CHECK` 约束,动约束就得重建表,风险远大于收益,所以继续走纯加列。
+
+v9(知识库)/ v10(邮件助理) 是纯建表;v11 改的是唯一约束(`ai_mail_proposals` 从 `UNIQUE(message_id, kind)` 换成 `(message_id, kind, payload_json)`,支持一封邮件产生多个日程动作),走的是 SQLite 的「建新表 → 拷数据 → 删旧表 → 改名」重建路径,全程单事务并保持 `foreign_keys=ON`。
 
 配套一条铁律:**中间步骤的版本号必须写死**,写 `SCHEMA_VERSION` 会给旧库盖上「已是最新」的章,把后续迁移整段跳过。
 
@@ -379,7 +381,7 @@ query
 | 指标 | 数值 |
 |:--|:--|
 | 代码规模 | 约 86,800 行生产代码 / 17,700 行测试 |
-| 测试 | **1073 passed / 0 failed / 10 ignored** |
+| 测试 | **1151 passed / 0 failed / 10 ignored** |
 | 测试结构 | 28 个集成测试文件 + 60 个内联测试模块 |
 | AI 侧 | 5 相位 · 22 工具 · 12 权限开关 · 7 条编排语料 |
 | 直接依赖 | 55 个 crates |
@@ -388,12 +390,12 @@ query
 
 </div>
 
-**测试**:1073 个测试,零失败。分层架构的直接收益是测试不需要真实服务器——`me-core` 的领域规则是纯函数,毫秒级跑完;`me-proto` 用本机 mock IMAP 测协议时序;`me-sync` 注入 scripted provider 跑端到端编排。
+**测试**:1151 个测试,零失败。分层架构的直接收益是测试不需要真实服务器——`me-core` 的领域规则是纯函数,毫秒级跑完;`me-proto` 用本机 mock IMAP 测协议时序;`me-sync` 注入 scripted provider 跑端到端编排。
 
 AI 侧尤其如此:`crates/me-sync/tests/ai_flow_mock.rs` 里有 7 条 `corpus_` 语料,每条断言**总轮数 / 工具序列 / 正文关键字段 / 清单终态与 `[结果]` 一致**。语料里的模型回答故意不写 `[结果]`,让引擎自己去合成——测的是引擎口径,不是测试自己写的文案。
 
 ```bash
-cargo test --workspace        # 1073 passed / 10 ignored
+cargo test --workspace        # 1151 passed / 10 ignored
 cargo deny check              # 许可证白名单 + 禁用 OpenSSL/native-tls + 依赖漏洞
 ```
 
@@ -484,6 +486,7 @@ MYEMAIL_GOOGLE_CLIENT_ID=xxx MYEMAIL_MICROSOFT_CLIENT_ID=xxx cargo build --relea
 | [doc/技术栈选用.md](doc/技术栈选用.md) | 逐项选型与**不引入**清单 |
 | [doc/可行性分析.md](doc/可行性分析.md) | 风险登记与 Spike 门禁 |
 | [doc/0.5.0发布说明.md](doc/0.5.0发布说明.md) | v0.5 的新增能力与迁移提示 |
+| [doc/0.6.0发布说明.md](doc/0.6.0发布说明.md) | v0.6 的新增能力与迁移提示 |
 | [CLAUDE.md](CLAUDE.md) | 面向 AI 助手的分层规则与行为不变量 |
 
 ---

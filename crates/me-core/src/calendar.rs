@@ -454,7 +454,11 @@ pub fn parse_datetime_input(raw: &str, all_day: bool) -> Option<i64> {
     let raw = raw.trim();
     if all_day && raw.len() == 10 {
         let date = NaiveDate::parse_from_str(raw, "%Y-%m-%d").ok()?;
-        return Some(date.and_hms_opt(0, 0, 0)?.and_utc().timestamp());
+        // 全天日程必须落在**本地零点**（与日历界面 `day_start_utc` 一致）。
+        // 若按 UTC 零点存，东八区会变成当天 08:00 到次日 08:00，
+        // 日历按本地日期区间判断覆盖时就会连第二天一起显示
+        //（「明天」的全天日程在日历上连「后天」也出现）。
+        return local_naive_to_utc(date.and_hms_opt(0, 0, 0)?);
     }
     if let Ok(parsed) = DateTime::parse_from_rfc3339(raw) {
         return Some(parsed.timestamp());
@@ -478,17 +482,32 @@ pub fn parse_datetime_input(raw: &str, all_day: bool) -> Option<i64> {
         "%Y-%m-%d %H:%M",
     ] {
         if let Ok(naive) = NaiveDateTime::parse_from_str(raw, format) {
-            return naive
-                .and_local_timezone(chrono::Local)
-                .single()
-                .map(|parsed| parsed.timestamp());
+            return local_naive_to_utc(naive);
         }
     }
     let date = NaiveDate::parse_from_str(raw, "%Y-%m-%d").ok()?;
-    date.and_hms_opt(0, 0, 0)?
-        .and_local_timezone(chrono::Local)
-        .single()
-        .map(|parsed| parsed.timestamp())
+    local_naive_to_utc(date.and_hms_opt(0, 0, 0)?)
+}
+
+/// 本地民用时间（无时区）→ UTC 秒，规则同 [`local_to_utc`]：
+/// 不存在的时刻顺延到跳变后第一个有效时刻、重复的时刻取较早一次。
+pub(crate) fn local_naive_to_utc(naive: NaiveDateTime) -> Option<i64> {
+    match chrono::Local.from_local_datetime(&naive) {
+        chrono::LocalResult::Single(dt) => Some(dt.timestamp()),
+        chrono::LocalResult::Ambiguous(earlier, _) => Some(earlier.timestamp()),
+        chrono::LocalResult::None => {
+            let mut probe = naive;
+            for _ in 0..180 {
+                probe += Duration::minutes(1);
+                match chrono::Local.from_local_datetime(&probe) {
+                    chrono::LocalResult::Single(dt) => return Some(dt.timestamp()),
+                    chrono::LocalResult::Ambiguous(earlier, _) => return Some(earlier.timestamp()),
+                    chrono::LocalResult::None => continue,
+                }
+            }
+            None
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1300,6 +1319,46 @@ mod tests {
         assert_eq!(due.len(), 2);
         assert_eq!(due[0].due_at, ny("2026-01-01 09:45"));
         assert_eq!(due[1].due_at, ny("2026-01-01 09:00"));
+    }
+
+    #[test]
+    fn all_day_date_parses_to_local_midnight() {
+        // 回归：全天日期曾按 UTC 零点解析，东八区变成当天 08:00 到次日 08:00，
+        // 日历按本地日期区间判断时会把「明天」的日程连「后天」一起显示。
+        let start = parse_datetime_input("2026-12-31", true).unwrap();
+        let expected_start = NaiveDate::from_ymd_opt(2026, 12, 31)
+            .unwrap()
+            .and_hms_opt(0, 0, 0)
+            .unwrap()
+            .and_local_timezone(chrono::Local)
+            .single()
+            .unwrap()
+            .timestamp();
+        assert_eq!(start, expected_start);
+        let start_local = Utc
+            .timestamp_opt(start, 0)
+            .single()
+            .unwrap()
+            .with_timezone(&chrono::Local);
+        assert_eq!(
+            start_local.date_naive(),
+            NaiveDate::from_ymd_opt(2026, 12, 31).unwrap()
+        );
+        assert_eq!(start_local.time(), chrono::NaiveTime::MIN);
+
+        // 次日零点解析出来正好是 +1 天，区间为 [12-31 00:00, 01-01 00:00)。
+        let end = parse_datetime_input("2027-01-01", true).unwrap();
+        let next_local = Utc
+            .timestamp_opt(end, 0)
+            .single()
+            .unwrap()
+            .with_timezone(&chrono::Local);
+        assert_eq!(
+            next_local.date_naive(),
+            NaiveDate::from_ymd_opt(2027, 1, 1).unwrap()
+        );
+        assert_eq!(next_local.time(), chrono::NaiveTime::MIN);
+        assert!(end > start);
     }
 
     #[test]

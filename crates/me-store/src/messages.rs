@@ -1003,6 +1003,49 @@ pub(crate) fn search_rows(
     Ok(rows)
 }
 
+/// 智能分析提示的补扫候选：收件箱 + 未读 + 正文已缓存 + 日期窗口内，
+/// 排除 `exclude` 里已总结过的 id。按日期倒序。
+pub(crate) fn list_smart_summary_candidates_conn(
+    conn: &Connection,
+    min_date: i64,
+    max_date: i64,
+    exclude: &[i64],
+    limit: u32,
+) -> Result<Vec<MessageId>, CoreError> {
+    let limit = i64::from(limit.clamp(1, 50));
+    let mut sql = String::from(
+        "SELECT m.id
+           FROM messages m
+           JOIN folders f ON f.id = m.folder_id
+          WHERE f.role = 'inbox'
+            AND (m.flags & 1) = 0
+            AND m.body_path IS NOT NULL AND m.body_path <> ''
+            AND m.date IS NOT NULL
+            AND m.date >= ?1 AND m.date <= ?2",
+    );
+    let mut values: Vec<i64> = vec![min_date, max_date];
+    if !exclude.is_empty() {
+        let placeholders = (0..exclude.len())
+            .map(|index| format!("?{}", index + 3))
+            .collect::<Vec<_>>()
+            .join(",");
+        sql.push_str(&format!(" AND m.id NOT IN ({placeholders})"));
+        values.extend_from_slice(exclude);
+    }
+    sql.push_str(&format!(
+        " ORDER BY m.date DESC, m.id DESC LIMIT ?{}",
+        values.len() + 1
+    ));
+    values.push(limit);
+    let mut stmt = conn.prepare(&sql).store()?;
+    let rows = stmt
+        .query_map(params_from_iter(values.iter()), |row| row.get::<_, i64>(0))
+        .store()?
+        .collect::<Result<Vec<_>, _>>()
+        .store()?;
+    Ok(rows.into_iter().map(MessageId).collect())
+}
+
 // ---------------------------------------------------------------------------
 // Trait impl
 // ---------------------------------------------------------------------------
@@ -1032,6 +1075,17 @@ impl MessageRepo for WritableStore {
     fn get_message(&self, id: MessageId) -> Result<Option<MessageSummary>, CoreError> {
         let conn = self.lock();
         get_message_conn(&conn, id)
+    }
+
+    fn list_smart_summary_candidates(
+        &self,
+        min_date: i64,
+        max_date: i64,
+        exclude: &[i64],
+        limit: u32,
+    ) -> Result<Vec<MessageId>, CoreError> {
+        let conn = self.lock();
+        list_smart_summary_candidates_conn(&conn, min_date, max_date, exclude, limit)
     }
 
     fn messages_with_broken_headers(&self, limit: u32) -> Result<Vec<MessageSummary>, CoreError> {

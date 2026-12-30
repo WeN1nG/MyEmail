@@ -18,14 +18,16 @@ use me_core::notify::{NotificationKind, NotificationPrefs};
 /// 同一类别的冷却窗口。`None` = 不冷却（每次一条）。
 ///
 /// 「AI 回复」不冷却：用户就是想知道「这次问完了」，压掉反而让人以为卡住。
-/// 新邮件 5 分钟、同步失败 30 分钟——这两个是「一段时间内只值得说一次」的事。
+/// 同步失败 30 分钟——这是「一段时间内只值得说一次」的事。
+/// （旧的「新邮件」类别已移除：新邮件改由「智能分析提示」总结后统一通知。）
 fn cooldown(kind: NotificationKind) -> Option<Duration> {
     match kind {
-        NotificationKind::NewMail => Some(Duration::from_secs(5 * 60)),
         NotificationKind::SyncFailed => Some(Duration::from_secs(30 * 60)),
         NotificationKind::AiReply
         | NotificationKind::KnowledgeIndexed
-        | NotificationKind::EmbedModelReady => None,
+        | NotificationKind::EmbedModelReady
+        // 智能分析提示：合并与去重已在钩子层完成，不再按类别压 5 分钟。
+        | NotificationKind::SmartSummary => None,
     }
 }
 
@@ -156,7 +158,7 @@ mod tests {
     fn foreground_never_notifies() {
         assert!(!should_notify(
             &prefs_all_on(),
-            NotificationKind::NewMail,
+            NotificationKind::SyncFailed,
             true,
             None,
             Instant::now()
@@ -166,10 +168,10 @@ mod tests {
     #[test]
     fn disabled_kind_never_notifies() {
         let mut prefs = prefs_all_on();
-        prefs.set(NotificationKind::NewMail, false);
+        prefs.set(NotificationKind::SyncFailed, false);
         assert!(!should_notify(
             &prefs,
-            NotificationKind::NewMail,
+            NotificationKind::SyncFailed,
             false,
             None,
             Instant::now()
@@ -177,7 +179,7 @@ mod tests {
         // 别的类别不受影响。
         assert!(should_notify(
             &prefs,
-            NotificationKind::SyncFailed,
+            NotificationKind::AiReply,
             false,
             None,
             Instant::now()
@@ -185,20 +187,20 @@ mod tests {
     }
 
     #[test]
-    fn new_mail_is_throttled_for_five_minutes() {
+    fn sync_failed_is_throttled_for_thirty_minutes() {
         let now = Instant::now();
         let just_sent = now.checked_sub(Duration::from_secs(60)).unwrap();
         assert!(!should_notify(
             &prefs_all_on(),
-            NotificationKind::NewMail,
+            NotificationKind::SyncFailed,
             false,
             Some(just_sent),
             now
         ));
-        let stale = now.checked_sub(Duration::from_secs(6 * 60)).unwrap();
+        let stale = now.checked_sub(Duration::from_secs(31 * 60)).unwrap();
         assert!(should_notify(
             &prefs_all_on(),
-            NotificationKind::NewMail,
+            NotificationKind::SyncFailed,
             false,
             Some(stale),
             now
@@ -216,6 +218,30 @@ mod tests {
             Some(just_sent),
             now
         ));
+    }
+
+    #[test]
+    fn smart_summary_is_never_throttled_but_still_foreground_suppressed() {
+        let now = Instant::now();
+        let just_sent = now.checked_sub(Duration::from_millis(1)).unwrap();
+        // 合并与去重已在钩子层完成：刚发过一条，下一条也不该被冷却吞掉。
+        assert!(should_notify(
+            &prefs_all_on(),
+            NotificationKind::SmartSummary,
+            false,
+            Some(just_sent),
+            now
+        ));
+        // 窗口在前台：沿用现有规则，不弹系统通知。
+        assert!(!should_notify(
+            &prefs_all_on(),
+            NotificationKind::SmartSummary,
+            true,
+            None,
+            now
+        ));
+        // 类别默认开（缺省 meta 即开）。
+        assert!(NotificationPrefs::default().is_on(NotificationKind::SmartSummary));
     }
 
     #[test]

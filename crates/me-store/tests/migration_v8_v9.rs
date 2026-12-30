@@ -112,7 +112,7 @@ fn v8_db_upgrades_to_v9_with_four_objects() {
         me_core::SCHEMA_VERSION,
         "升级后版本号应等于 SCHEMA_VERSION"
     );
-    assert_eq!(me_core::SCHEMA_VERSION, 10);
+    assert_eq!(me_core::SCHEMA_VERSION, 11);
 
     let conn = Connection::open(dir.path().join("myemail.db")).expect("open");
     for name in V9_OBJECTS {

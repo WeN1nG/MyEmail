@@ -12,6 +12,7 @@ pub mod engine;
 pub mod events;
 pub mod indexer;
 pub mod knowledge;
+mod mail_ai;
 mod mail_assistant;
 pub mod oauth_flow;
 pub mod tasks;
@@ -29,9 +30,9 @@ use me_core::port::{BrowserOpener, ImapSession, SmtpSender, StorePort};
 use me_core::{
     APP_NAME, Account, AccountId, AuthCredential, Command, ConnectionState, CoreError,
     DEFAULT_POLL_SECS, DraftContent, DraftId, DraftStatus, ErrorScope, Event, FlagOp, Flags,
-    FolderRole, HtmlRendererMode, MAX_POLL_SECS, MIN_POLL_SECS, MessageId, MessageSummary,
-    MusicOrder, OAuthClientConfig, OAuthProvider, OutgoingMessage, SavedSearch, SavedSearchId,
-    SavedSearchQuery, SearchQuery, SendFailureKind, ThemeMode,
+    FolderId, FolderRole, HtmlRendererMode, MAX_POLL_SECS, MIN_POLL_SECS, MessageId,
+    MessageSummary, MusicOrder, OAuthClientConfig, OAuthProvider, OutgoingMessage, SavedSearch,
+    SavedSearchId, SavedSearchQuery, SearchQuery, SendFailureKind, ThemeMode,
 };
 use me_store::cache::{self, CachePaths};
 use tokio::sync::mpsc;
@@ -89,8 +90,15 @@ pub struct Inner<S, F, M> {
     pub(crate) ai_provider: RwLock<Option<Arc<dyn me_core::ai::AiProvider>>>,
     /// 邮件助理开关（快路径闸门；持久真相在 `meta.ai_mail_assistant`）。
     pub(crate) mail_assistant_enabled: AtomicBool,
-    /// 邮件助理分析串行化（全局 1 路）：后台读信不抢对话的模型并发预算。
-    pub(crate) mail_assistant_slots: tokio::sync::Semaphore,
+    /// 智能分析提示（新邮件总结钩子）开关（快路径闸门；持久真相在 `meta.ai_smart_summary`）。
+    pub(crate) smart_summary_enabled: AtomicBool,
+    /// 邮件 AI 分析（助理 + 总结合并后的单次调用）串行化（全局 1 路）：
+    /// 后台读信不抢对话的模型并发预算。
+    pub(crate) mail_ai_slots: tokio::sync::Semaphore,
+    /// 邮件 AI 分析的批次队列状态（两个功能共用一个队列）。
+    pub(crate) mail_ai_queue: Mutex<mail_ai::MailAiQueue>,
+    /// 邮件 AI 分析的窗口参数（默认 15s / 5s；测试可注入短窗口）。
+    pub(crate) mail_ai_timing: Mutex<mail_ai::MailAiTiming>,
     /// 会话内 AI 状态：配置、密钥兜底、隐私确认、进行中的流。
     pub(crate) ai_state: Mutex<AiState>,
     /// AI 音乐工具的等待表：`call_id -> 回执通道`。
@@ -190,7 +198,11 @@ where
                 weather_state: Mutex::new(WeatherState::default()),
                 ai_provider: RwLock::new(None),
                 mail_assistant_enabled: AtomicBool::new(false),
-                mail_assistant_slots: tokio::sync::Semaphore::new(1),
+                // 与持久化缺省一致：没有显式关闭就按开启；`load_settings` 会再读一次 meta。
+                smart_summary_enabled: AtomicBool::new(true),
+                mail_ai_slots: tokio::sync::Semaphore::new(1),
+                mail_ai_queue: Mutex::new(mail_ai::MailAiQueue::default()),
+                mail_ai_timing: Mutex::new(mail_ai::MailAiTiming::default()),
                 ai_state: Mutex::new(AiState::default()),
                 ai_music_pending: Mutex::new(HashMap::new()),
                 threads_running: AtomicBool::new(false),
@@ -205,11 +217,13 @@ where
         self.load_oauth_configs().await;
         self.load_ai_settings().await;
         self.startup();
-        // 启动补扫：默认开启 / 重启后，最近窗口里正文已缓存却还没分析过的邮件
-        // （例如刚收到就关掉应用，或老库刚升级）在这里补上，不必等用户点开邮件。
-        if self.inner.mail_assistant_enabled.load(Ordering::Relaxed) {
+        // 启动补扫：任一功能开启时，把最近窗口里正文已缓存却还没处理完的邮件
+        // （例如刚收到就关掉应用，或老库刚升级）补进统一队列，不必等用户点开邮件。
+        if self.inner.mail_assistant_enabled.load(Ordering::Relaxed)
+            || self.inner.smart_summary_enabled.load(Ordering::Relaxed)
+        {
             let service = self.clone();
-            tokio::spawn(async move { service.sweep_recent_mail_for_assistant().await });
+            tokio::spawn(async move { service.sweep_recent_mail_for_ai().await });
         }
 
         while let Some(command) = command_rx.recv().await {
@@ -341,6 +355,9 @@ where
             .mail_assistant_enabled
             .store(ai_mail_assistant, Ordering::Relaxed);
 
+        // 智能分析提示：加载开关 / since / done 镜像（since 缺失时补写当前时刻，不回填）。
+        let ai_smart_summary = self.load_mail_ai_summary_settings().await;
+
         let music = self
             .db(|s| {
                 Ok((
@@ -442,6 +459,7 @@ where
             music_order,
             daily_briefing_prompt,
             ai_mail_assistant,
+            ai_smart_summary,
             notification_prefs,
             knowledge,
         })
@@ -824,6 +842,10 @@ where
                 let service = self.clone();
                 tokio::spawn(async move { service.handle_set_flags(ids, flags).await });
             }
+            Command::MarkAllRead { folders } => {
+                let service = self.clone();
+                tokio::spawn(async move { service.handle_mark_all_read(folders).await });
+            }
             Command::MoveToTrash(ids) => {
                 let service = self.clone();
                 tokio::spawn(async move { service.handle_move_to_trash(ids).await });
@@ -1184,6 +1206,10 @@ where
                 let service = self.clone();
                 tokio::spawn(async move { service.handle_set_ai_mail_assistant(enabled).await });
             }
+            Command::SetAiSmartSummary { enabled } => {
+                let service = self.clone();
+                tokio::spawn(async move { service.handle_set_ai_smart_summary(enabled).await });
+            }
             Command::AcceptMailProposal { id } => {
                 let service = self.clone();
                 tokio::spawn(async move { service.handle_accept_mail_proposal(id).await });
@@ -1528,6 +1554,86 @@ where
                 })
                 .await;
             }
+        }
+    }
+
+    /// 把指定文件夹里的全部未读邮件标为已读：本地落库 + 写 `pending_flags`，
+    /// 再异步推送到服务器（`flush_flags` 走 IMAP `UID STORE ... FLAGS`）。
+    async fn handle_mark_all_read(&self, folders: Vec<FolderId>) {
+        let mut accounts = std::collections::BTreeSet::new();
+        for folder in folders {
+            let folder_struct = match self.db(move |s| s.get_folder(folder)).await {
+                Ok(Some(folder)) => folder,
+                Ok(None) => continue,
+                Err(err) => {
+                    self.emit(Event::Error {
+                        scope: ErrorScope::Folder(folder),
+                        message: err.user_message(),
+                    })
+                    .await;
+                    continue;
+                }
+            };
+
+            // **整个文件夹**都算，不限 UI 当前加载的一页。
+            let mut ids = Vec::new();
+            let mut cursor = None;
+            loop {
+                let page = self
+                    .db(move |s| me_core::port::MessageRepo::list_messages(&s, folder, cursor, 200))
+                    .await;
+                match page {
+                    Ok(messages) if messages.is_empty() => break,
+                    Ok(messages) => {
+                        let short = messages.len() < 200;
+                        for message in &messages {
+                            if !message.flags.is_seen() {
+                                ids.push(message.id);
+                            }
+                        }
+                        cursor = messages.last().map(|m| (m.date.unwrap_or(0), m.id.0));
+                        if short {
+                            break;
+                        }
+                    }
+                    Err(err) => {
+                        self.emit(Event::Error {
+                            scope: ErrorScope::Folder(folder),
+                            message: err.user_message(),
+                        })
+                        .await;
+                        break;
+                    }
+                }
+            }
+
+            if ids.is_empty() {
+                continue;
+            }
+            match self
+                .db(move |s| s.apply_local_flags(&ids, FlagOp::Set(Flags::SEEN)))
+                .await
+            {
+                Ok(changed) => {
+                    if !changed.is_empty() {
+                        self.emit(Event::FlagsChanged { items: changed }).await;
+                        accounts.insert(folder_struct.account);
+                    }
+                }
+                Err(err) => {
+                    self.emit(Event::Error {
+                        scope: ErrorScope::Folder(folder),
+                        message: err.user_message(),
+                    })
+                    .await;
+                }
+            }
+        }
+
+        for account in accounts {
+            let service = self.clone();
+            let token = CancellationToken::new();
+            tokio::spawn(async move { service.flush_flags(account, token).await });
         }
     }
 

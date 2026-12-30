@@ -103,9 +103,15 @@ fn proposals_are_created_listed_and_deduplicated() {
     );
     assert!(
         !writable
+            .insert_mail_proposal(&proposal(first, "评审会议"))
+            .unwrap(),
+        "同一封邮件同 kind 同 payload 只保留第一条（幂等兜底）"
+    );
+    assert!(
+        writable
             .insert_mail_proposal(&proposal(first, "改个标题"))
             .unwrap(),
-        "同一封邮件同一种提议只保留第一条"
+        "v11：同一封邮件同 kind 但 payload 不同应允许（可同时有多个动作）"
     );
     assert!(
         writable
@@ -118,25 +124,28 @@ fn proposals_are_created_listed_and_deduplicated() {
         .read_only()
         .list_pending_mail_proposals_readonly(20)
         .expect("list");
-    assert_eq!(pending.len(), 2);
+    assert_eq!(pending.len(), 3);
     assert_eq!(pending[0].action.title(), "面试");
+    assert_eq!(pending[1].action.title(), "改个标题");
     assert_eq!(
-        pending[1].action.title(),
+        pending[2].action.title(),
         "评审会议",
         "重复插入没有覆盖原标题"
     );
-    assert_eq!(pending[1].message, first);
-    assert_eq!(pending[1].status, MailProposalStatus::Pending);
-    assert_eq!(pending[1].reason, "邮件里约了评审会");
-    let MailProposalAction::CalendarEvent(event) = &pending[1].action;
+    assert_eq!(pending[2].message, first);
+    assert_eq!(pending[2].status, MailProposalStatus::Pending);
+    assert_eq!(pending[2].reason, "邮件里约了评审会");
+    let MailProposalAction::CalendarEvent(event) = &pending[2].action else {
+        panic!("应当是新增日程提议");
+    };
     assert_eq!(event.location.as_deref(), Some("3 楼会议室"));
     assert_eq!(event.start_utc, 1_766_100_000);
 
     let by_id = writable
-        .get_mail_proposal(pending[1].id)
+        .get_mail_proposal(pending[2].id)
         .unwrap()
         .expect("exists");
-    assert_eq!(by_id, pending[1]);
+    assert_eq!(by_id, pending[2]);
 }
 
 #[test]

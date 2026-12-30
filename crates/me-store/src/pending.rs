@@ -58,6 +58,35 @@ pub(crate) fn pending_flags_conn(
     Ok(rows)
 }
 
+pub(crate) fn pending_flags_for_account_conn(
+    conn: &Connection,
+    account: AccountId,
+    limit: u32,
+) -> Result<Vec<(MessageId, Flags, u32)>, CoreError> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT p.message_id, p.target_flags, p.attempts
+               FROM pending_flags p
+               JOIN messages m ON m.id = p.message_id
+              WHERE m.account_id = ?1
+              ORDER BY p.updated_at, p.message_id
+              LIMIT ?2",
+        )
+        .store()?;
+    let rows = stmt
+        .query_map(params![account.0, i64::from(limit)], |row| {
+            Ok((
+                MessageId(row.get(0)?),
+                Flags::from_bits(row.get::<_, i64>(1)? as u32),
+                row.get::<_, i64>(2)? as u32,
+            ))
+        })
+        .store()?
+        .collect::<Result<Vec<_>, _>>()
+        .store()?;
+    Ok(rows)
+}
+
 pub(crate) fn clear_pending_flags_conn(
     conn: &Connection,
     message: MessageId,
@@ -207,6 +236,15 @@ impl PendingRepo for WritableStore {
     fn pending_flags(&self, limit: u32) -> Result<Vec<(MessageId, Flags, u32)>, CoreError> {
         let conn = self.lock();
         pending_flags_conn(&conn, limit)
+    }
+
+    fn pending_flags_for_account(
+        &self,
+        account: AccountId,
+        limit: u32,
+    ) -> Result<Vec<(MessageId, Flags, u32)>, CoreError> {
+        let conn = self.lock();
+        pending_flags_for_account_conn(&conn, account, limit)
     }
 
     fn clear_pending_flags(&self, message: MessageId) -> Result<(), CoreError> {

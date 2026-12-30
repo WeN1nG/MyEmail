@@ -1,12 +1,14 @@
 //! 同步主流程：文件夹合并 → 增量拉取 → 标志回拉 → 待同步标志/操作执行。
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 
 use me_core::model::{FolderRole, NewMessage, effective_date};
 use me_core::port::{
     FlagStoreMode, FolderInfo, ImapSession, ImapSessionFactory, PendingOp, PendingOpKind, UidRange,
 };
-use me_core::{Account, AccountId, CoreError, ErrorScope, Event, Flags, Folder, FolderId};
+use me_core::{
+    Account, AccountId, CoreError, ErrorScope, Event, Flags, Folder, FolderId, MessageId,
+};
 use tokio_util::sync::CancellationToken;
 
 use crate::tasks::BACKOFF_SECS;
@@ -315,6 +317,8 @@ where
                     .db(move |s| s.insert_messages(account_id, folder_id, &batch, new_last))
                     .await?;
                 if !inserted.is_empty() {
+                    // 邮件 AI 分析入口 A：收件箱未读新邮件登记为一批（等正文就绪）。
+                    self.note_mail_ai_new(folder, &inserted);
                     self.emit(Event::MessagesAppended {
                         folder: folder.id,
                         messages: inserted,
@@ -470,46 +474,87 @@ where
     }
 
     async fn flush_flags_with_session(&self, account: &Account, session: &mut F::Session) {
-        let pending = match self.db(|s| s.pending_flags(500)).await {
-            Ok(pending) => pending,
-            Err(_) => return,
-        };
+        // 本轮推送失败的邮件不再重试（attempts 已 +1，留给下一轮同步），
+        // 否则失败行会被反复取到、挡住后面的待同步标志。
+        let mut failed: HashSet<MessageId> = HashSet::new();
         let mut current_folder: Option<String> = None;
-        for (message_id, target, _attempts) in pending {
-            let message = match self.db(move |s| s.get_message(message_id)).await {
-                Ok(Some(message)) => message,
-                _ => continue,
-            };
-            let Some(uid) = message.uid else { continue };
-            if message.account != account.id {
-                continue;
-            }
-            let folder = match self.db(move |s| s.get_folder(message.folder)).await {
-                Ok(Some(folder)) => folder,
-                _ => continue,
-            };
-            if current_folder.as_deref() != Some(folder.name.as_str()) {
-                if let Err(err) = session.select(&folder.name).await {
-                    tracing::warn!(folder = %folder.name, error = %err.user_message(), "select failed while flushing flags");
-                    continue;
-                }
-                current_folder = Some(folder.name.clone());
-            }
-            match session
-                .store_flags(&[uid], target, FlagStoreMode::Replace)
+        let account_id = account.id;
+        loop {
+            let pending = match self
+                .db(move |s| s.pending_flags_for_account(account_id, FLAG_BATCH))
                 .await
             {
-                Ok(()) => {
-                    let _ = self.db(move |s| s.clear_pending_flags(message_id)).await;
+                Ok(pending) => pending,
+                Err(_) => return,
+            };
+            // 按（文件夹、目标标志）分组：同一组用一条 UID STORE 推完。
+            // 逐封推太慢，「全部已读」可能一次产生上千条待同步记录。
+            let mut groups: BTreeMap<(String, u32), Vec<(MessageId, u32)>> = BTreeMap::new();
+            let mut any = false;
+            for (message_id, target, _attempts) in pending {
+                if failed.contains(&message_id) {
+                    continue;
                 }
-                Err(err) => {
-                    let message = err.user_message();
-                    let message_for_db = message.clone();
-                    let _ = self
-                        .db(move |s| s.bump_pending_flags_attempt(message_id, &message_for_db))
-                        .await;
-                    tracing::warn!(message = message_id.0, error = %message, "failed to push flags");
+                any = true;
+                let message = match self.db(move |s| s.get_message(message_id)).await {
+                    Ok(Some(message)) => message,
+                    _ => continue,
+                };
+                let Some(uid) = message.uid else { continue };
+                if message.account != account.id {
+                    continue;
                 }
+                let folder = match self.db(move |s| s.get_folder(message.folder)).await {
+                    Ok(Some(folder)) => folder,
+                    _ => continue,
+                };
+                groups
+                    .entry((folder.name, target.bits()))
+                    .or_default()
+                    .push((message_id, uid));
+            }
+            if !any || groups.is_empty() {
+                break;
+            }
+            let mut progressed = false;
+            for ((folder_name, target_bits), items) in groups {
+                let target = Flags::from_bits(target_bits);
+                if current_folder.as_deref() != Some(folder_name.as_str()) {
+                    if let Err(err) = session.select(&folder_name).await {
+                        tracing::warn!(folder = %folder_name, error = %err.user_message(), "select failed while flushing flags");
+                        failed.extend(items.iter().map(|(id, _)| *id));
+                        continue;
+                    }
+                    current_folder = Some(folder_name);
+                }
+                let uids: Vec<u32> = items.iter().map(|(_, uid)| *uid).collect();
+                match session
+                    .store_flags(&uids, target, FlagStoreMode::Replace)
+                    .await
+                {
+                    Ok(()) => {
+                        progressed = true;
+                        for (message_id, _) in items {
+                            let _ = self.db(move |s| s.clear_pending_flags(message_id)).await;
+                        }
+                    }
+                    Err(err) => {
+                        let error = err.user_message();
+                        for (message_id, _) in items {
+                            let error_for_db = error.clone();
+                            let _ = self
+                                .db(move |s| {
+                                    s.bump_pending_flags_attempt(message_id, &error_for_db)
+                                })
+                                .await;
+                            failed.insert(message_id);
+                        }
+                        tracing::warn!(error = %error, "failed to push flags");
+                    }
+                }
+            }
+            if !progressed {
+                break;
             }
         }
     }

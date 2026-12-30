@@ -85,46 +85,18 @@ fn apply_daily_briefing_event(state: &mut UiState, conversation: me_core::ai::Ai
     state.ai_conversations_dirty = true;
 }
 
-/// 新邮件通知的**纯判定**：该不该发、发什么。`None` = 不发。
+/// 智能分析提示的通知内容：只认 `Event::AiSummaryReady`，标题或正文为空则不发。
 ///
-/// 三条缺一不可，任何一条不满足都**静默跳过**（这条链路没有错误路径）：
-///
-/// 1. 目录**已知**且 `role = Inbox`。未知说明目录还没加载（首次同步时
-///    `state.folders` 是空的），那时本来也不该弹「5000 封新邮件」；
-///    收件箱之外（废件箱 / 已发送 / 草稿）也不弹。
-/// 2. 至少一封**未读**。全是已读说明这是补拉历史，不是新到。
-/// 3. 未读邮件里第一封的发件人与主题做正文，多封只说数量。
-///
-/// 抽成自由函数是为了能离屏测：`MyEmailApp` 需要整个 eframe 上下文与后端通道。
-fn new_mail_toast(
-    folders: &std::collections::BTreeMap<me_core::AccountId, Vec<me_core::Folder>>,
-    folder: me_core::FolderId,
-    messages: &[me_core::MessageSummary],
-) -> Option<(String, String)> {
-    let is_inbox = folders
-        .values()
-        .flatten()
-        .any(|known| known.id == folder && known.role == me_core::FolderRole::Inbox);
-    if !is_inbox {
-        return None;
+/// 抽成自由函数是为了能离屏测：`handle_event` 需要整个 eframe 上下文。
+fn ai_summary_toast(event: &Event) -> Option<(&str, &str)> {
+    match event {
+        Event::AiSummaryReady { title, body }
+            if !title.trim().is_empty() && !body.trim().is_empty() =>
+        {
+            Some((title.as_str(), body.as_str()))
+        }
+        _ => None,
     }
-    let unread: Vec<&me_core::MessageSummary> = messages
-        .iter()
-        .filter(|message| !message.flags.is_seen())
-        .collect();
-    let first = unread.first()?;
-    let body = if unread.len() == 1 {
-        let from = first
-            .from
-            .as_ref()
-            .map(|address| address.name.as_deref().unwrap_or(&address.addr))
-            .unwrap_or("未知发件人");
-        let subject = first.subject.as_deref().unwrap_or("(无主题)");
-        format!("{from} · {}", me_core::truncate_chars(subject, 40))
-    } else {
-        format!("{} 封新邮件", unread.len())
-    };
-    Some(("新邮件".to_string(), body))
 }
 
 impl<R: ReadOnlyRepo + Clone + 'static> MyEmailApp<R> {
@@ -183,33 +155,6 @@ impl<R: ReadOnlyRepo + Clone + 'static> MyEmailApp<R> {
         );
     }
 
-    /// 新邮件：**只对收件箱**、**只在有未读**时发。
-    ///
-    /// 判定本身抽成 [`new_mail_toast`]（纯函数、可单测），这里只负责记日志与发送。
-    /// 日志是刻意留的：这条链路的失败是**静默**的（目录不认识 / 全是已读 /
-    /// 窗口在前台都会被跳过），没有日志就只能靠猜。
-    fn notify_new_mail(&self, folder: me_core::FolderId, messages: &[me_core::MessageSummary]) {
-        let unread = messages.iter().filter(|m| !m.flags.is_seen()).count();
-        let Some((title, body)) = new_mail_toast(&self.state.folders, folder, messages) else {
-            tracing::info!(
-                folder = folder.0,
-                appended = messages.len(),
-                unread,
-                "新邮件通知：不满足条件（非收件箱 / 无未读 / 目录未知）"
-            );
-            return;
-        };
-        tracing::info!(
-            folder = folder.0,
-            appended = messages.len(),
-            unread,
-            focused = self.focused,
-            %body,
-            "新邮件通知：进入发送判定"
-        );
-        self.notify(me_core::NotificationKind::NewMail, &title, &body);
-    }
-
     /// 记一次连接状态，连续失败到第 3 次才发通知。
     ///
     /// `ConnectionState::Backoff` 只带 `retry_at`、不带重试次数，所以只能自己数。
@@ -264,8 +209,8 @@ impl<R: ReadOnlyRepo + Clone + 'static> MyEmailApp<R> {
 
     /// 把**所有账户**的目录表读进 `state.folders`。
     ///
-    /// 侧栏只画当前账户（`folders_of(selected)`），但「新邮件要不要弹通知」得能
-    /// 认出**任意**账户的收件箱——只加载选中账户时，另一个账户收信永远不通知。
+    /// 侧栏只画当前账户（`folders_of(selected)`），但统一收件箱的「全部已读」
+    /// 等入口要按角色认出**任意**账户的收件箱——只加载选中账户时会漏掉别的账户。
     /// 目录数量是几十条，两个账户各一次短查询，启动时付得起。
     fn refresh_all_folder_roles(&mut self) {
         for account in self.state.accounts.clone() {
@@ -588,8 +533,9 @@ impl<R: ReadOnlyRepo + Clone + 'static> MyEmailApp<R> {
 
     /// 重读待确认的邮件助理提议，并拼上来源邮件摘要。
     ///
-    /// 过期的提议（日程时间已过）不弹：用户看到也来不及再添加；
+    /// 过期的提议（日程时间已过）不弹：用户看到也来不及再添加/修改；
     /// 后端在「确认」时同样会拦截并自动忽略，两处口径一致。
+    /// 删除提议不按时间过滤——已过期的日程也允许按取消邮件删掉。
     fn refresh_mail_proposals(&mut self) {
         self.state.mail_proposals_dirty = false;
         let list = match self.repo.list_pending_mail_proposals_readonly(
@@ -604,16 +550,32 @@ impl<R: ReadOnlyRepo + Clone + 'static> MyEmailApp<R> {
         let now = me_core::now_unix();
         let mut views = Vec::new();
         for proposal in list {
-            let me_core::mail_assistant::MailProposalAction::CalendarEvent(event) =
-                &proposal.action;
-            let expired = if event.all_day {
-                event.start_utc.saturating_add(86_400) <= now
-            } else {
-                event.start_utc.saturating_add(300) < now
+            let expired = match &proposal.action {
+                me_core::mail_assistant::MailProposalAction::CalendarEvent(event) => {
+                    if event.all_day {
+                        event.start_utc.saturating_add(86_400) <= now
+                    } else {
+                        event.start_utc.saturating_add(300) < now
+                    }
+                }
+                me_core::mail_assistant::MailProposalAction::CalendarUpdate(update) => {
+                    update.end_utc <= now
+                }
+                me_core::mail_assistant::MailProposalAction::CalendarDelete(_) => false,
             };
             if expired {
                 continue;
             }
+            let recurring = match proposal.action.target_event_id() {
+                Some(event_id) => match self.repo.get_calendar_event_readonly(event_id) {
+                    Ok(Some(event)) => event
+                        .rrule
+                        .as_deref()
+                        .is_some_and(|rule| !rule.trim().is_empty()),
+                    _ => false,
+                },
+                None => false,
+            };
             let (subject, from) = match self.repo.get_message_readonly(proposal.message) {
                 Ok(Some(message)) => (
                     message
@@ -631,6 +593,7 @@ impl<R: ReadOnlyRepo + Clone + 'static> MyEmailApp<R> {
                 proposal,
                 subject,
                 from,
+                recurring,
             });
         }
         self.state.mail_proposals = views;
@@ -1194,6 +1157,7 @@ impl<R: ReadOnlyRepo + Clone + 'static> MyEmailApp<R> {
                 music_order,
                 daily_briefing_prompt,
                 ai_mail_assistant,
+                ai_smart_summary,
                 notification_prefs,
                 knowledge,
             } => {
@@ -1219,6 +1183,7 @@ impl<R: ReadOnlyRepo + Clone + 'static> MyEmailApp<R> {
                 // 内容会被一次设置重载悄悄覆盖。
                 self.state.daily_briefing_prompt = daily_briefing_prompt;
                 self.state.ai_mail_assistant = ai_mail_assistant;
+                self.state.ai_smart_summary = ai_smart_summary;
                 self.state.notification_prefs = notification_prefs;
                 // 知识库：容量、确认标记、模型是否就绪、转换器探测结果。
                 // 模型状态变了要重拉列表（列表里的「向量」一栏依赖它）。
@@ -1476,9 +1441,6 @@ impl<R: ReadOnlyRepo + Clone + 'static> MyEmailApp<R> {
                 }
             }
             Event::MessagesAppended { folder, messages } => {
-                // 通知**先于**搜索态判断：正在搜索时列表不该动，但「来了新邮件」
-                // 这件事照样值得告诉用户。
-                self.notify_new_mail(folder, &messages);
                 if self.state.search.active {
                     return;
                 }
@@ -2059,6 +2021,16 @@ impl<R: ReadOnlyRepo + Clone + 'static> MyEmailApp<R> {
             Event::MailProposalsChanged => {
                 self.state.mail_proposals_dirty = true;
                 self.state.mail_proposal_busy = false;
+            }
+            Event::AiSummaryReady { .. } => {
+                // 摘要正文不落库、不进会话，也不写日志（只记字数）。
+                if let Some((title, body)) = ai_summary_toast(&event) {
+                    tracing::info!(
+                        chars = body.chars().count(),
+                        "智能分析提示：收到摘要事件，交给系统通知"
+                    );
+                    self.notify(me_core::NotificationKind::SmartSummary, title, body);
+                }
             }
             Event::MailProposalResolved {
                 accepted,
@@ -2647,6 +2619,52 @@ mod tests {
     }
 
     #[test]
+    fn ai_summary_event_maps_to_notification_content() {
+        let event = Event::AiSummaryReady {
+            title: "智能分析提示（2 封新邮件）".into(),
+            body: "摘要".into(),
+        };
+        assert_eq!(
+            ai_summary_toast(&event),
+            Some(("智能分析提示（2 封新邮件）", "摘要"))
+        );
+        // 空标题 / 空正文都不发。
+        assert_eq!(
+            ai_summary_toast(&Event::AiSummaryReady {
+                title: "  ".into(),
+                body: "摘要".into(),
+            }),
+            None
+        );
+        assert_eq!(
+            ai_summary_toast(&Event::AiSummaryReady {
+                title: "标题".into(),
+                body: String::new(),
+            }),
+            None
+        );
+        // 其它事件不归它管。
+        assert_eq!(ai_summary_toast(&Event::IndexRebuilt { indexed: 1 }), None);
+        // 后台 + 类别默认开 → 该发；前台 → 抑制。
+        let prefs = me_core::NotificationPrefs::default();
+        let now = std::time::Instant::now();
+        assert!(crate::notify::should_notify(
+            &prefs,
+            me_core::NotificationKind::SmartSummary,
+            false,
+            None,
+            now
+        ));
+        assert!(!crate::notify::should_notify(
+            &prefs,
+            me_core::NotificationKind::SmartSummary,
+            true,
+            None,
+            now
+        ));
+    }
+
+    #[test]
     fn state_event_updates_position_while_not_scrubbing() {
         let mut state = UiState::default();
         apply_audio_event(&mut state, AudioEvent::State(snapshot(5_000)));
@@ -2825,121 +2843,5 @@ mod tests {
         );
         assert!(state.ai_conversations_dirty, "会话列表要重拉");
         assert!(state.ai_messages_dirty, "消息要重拉");
-    }
-
-    // -----------------------------------------------------------------------
-    // 新邮件通知的判定
-    // -----------------------------------------------------------------------
-
-    fn folder(id: i64, account: i64, role: me_core::FolderRole) -> me_core::Folder {
-        me_core::Folder {
-            id: me_core::FolderId(id),
-            account: me_core::AccountId(account),
-            name: format!("folder-{id}"),
-            delimiter: Some('/'),
-            role,
-            uid_validity: 1,
-            last_uid: 1,
-            deleted_on_server: false,
-        }
-    }
-
-    fn mail(id: i64, folder_id: i64, subject: &str, seen: bool) -> me_core::MessageSummary {
-        me_core::MessageSummary {
-            id: me_core::MessageId(id),
-            account: me_core::AccountId(1),
-            folder: me_core::FolderId(folder_id),
-            uid: Some(id as u32),
-            message_id: None,
-            subject: Some(subject.to_string()),
-            from: Some(me_core::Address::new(
-                Some("AAA建材王哥".to_string()),
-                "sender@example.com",
-            )),
-            to: Vec::new(),
-            cc: Vec::new(),
-            date: Some(id),
-            date_source: me_core::DateSource::Header,
-            size: None,
-            flags: if seen {
-                me_core::Flags::SEEN
-            } else {
-                me_core::Flags::NONE
-            },
-            snippet: None,
-            has_attachment: false,
-            body_cached: false,
-            in_reply_to: None,
-            references: Vec::new(),
-        }
-    }
-
-    fn folders_with_inbox() -> std::collections::BTreeMap<me_core::AccountId, Vec<me_core::Folder>>
-    {
-        let mut folders = std::collections::BTreeMap::new();
-        folders.insert(
-            me_core::AccountId(1),
-            vec![
-                folder(2, 1, me_core::FolderRole::Inbox),
-                folder(3, 1, me_core::FolderRole::Sent),
-            ],
-        );
-        folders
-    }
-
-    #[test]
-    fn new_mail_toast_names_the_sender_and_subject() {
-        let folders = folders_with_inbox();
-        let toast = new_mail_toast(
-            &folders,
-            me_core::FolderId(2),
-            &[mail(1, 2, "季度复盘", false)],
-        );
-        let (title, body) = toast.expect("收件箱里的未读邮件必须通知");
-        assert_eq!(title, "新邮件");
-        assert_eq!(body, "AAA建材王哥 · 季度复盘");
-    }
-
-    #[test]
-    fn new_mail_toast_counts_batches() {
-        let folders = folders_with_inbox();
-        let toast = new_mail_toast(
-            &folders,
-            me_core::FolderId(2),
-            &[mail(1, 2, "a", false), mail(2, 2, "b", false)],
-        );
-        assert_eq!(toast.unwrap().1, "2 封新邮件");
-    }
-
-    /// 非收件箱（已发送 / 废件箱）不通知。
-    #[test]
-    fn new_mail_toast_ignores_non_inbox() {
-        let folders = folders_with_inbox();
-        assert!(
-            new_mail_toast(&folders, me_core::FolderId(3), &[mail(1, 3, "回复", false)]).is_none()
-        );
-    }
-
-    /// 目录还没加载（首次同步）时 `folders` 是空的——不能把它当成收件箱。
-    #[test]
-    fn new_mail_toast_requires_known_folder() {
-        let empty = std::collections::BTreeMap::new();
-        assert!(new_mail_toast(&empty, me_core::FolderId(2), &[mail(1, 2, "x", false)]).is_none());
-    }
-
-    /// 全是已读说明是补拉历史，不是新到。
-    #[test]
-    fn new_mail_toast_skips_seen_only_batches() {
-        let folders = folders_with_inbox();
-        assert!(
-            new_mail_toast(&folders, me_core::FolderId(2), &[mail(1, 2, "旧信", true)]).is_none()
-        );
-        // 混着来时按未读算，已读那封不进数量。
-        let toast = new_mail_toast(
-            &folders,
-            me_core::FolderId(2),
-            &[mail(1, 2, "旧信", true), mail(2, 2, "新信", false)],
-        );
-        assert_eq!(toast.unwrap().1, "AAA建材王哥 · 新信");
     }
 }

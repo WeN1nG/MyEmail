@@ -9,12 +9,14 @@ pub mod calendar;
 pub mod command;
 pub mod error;
 pub mod knowledge;
+pub mod mail_ai;
 pub mod mail_assistant;
 pub mod model;
 pub mod music;
 pub mod notify;
 pub mod port;
 pub mod search_syntax;
+pub mod smart_summary;
 pub mod text;
 pub mod thread;
 pub mod weather;
@@ -60,8 +62,13 @@ pub use knowledge::{
     reference_price_per_mtok, render_rag_context, rrf_fuse, shift_locator, split_structured,
     split_text_batches,
 };
+pub use mail_ai::{
+    CalendarEntry, CalendarUpdatePatch, MailAiAction, MailAiMail, MailAiReply,
+    build_compact_system_prompt, build_mail_ai_prompt, build_mail_ai_system_prompt, is_truncated,
+    parse_mail_ai_reply, parse_mail_ai_reply_compact,
+};
 pub use mail_assistant::{
-    CalendarEventProposal, MAIL_ASSISTANT_PROMPT, MailAssistantAnalysis, MailProposal,
+    CalendarDeleteProposal, CalendarEventProposal, CalendarUpdateProposal, MailProposal,
     MailProposalAction, MailProposalId, MailProposalKind, MailProposalStatus, NewMailProposal,
 };
 pub use music::{MusicAction, MusicOp, MusicOrder, MusicOutcome, MusicQueue};
@@ -100,6 +107,10 @@ pub use port::{
     ReadOnlyRepo, SearchOutcome, SearchRepo, SelectedFolder, SmtpSender, StorePort, UidRange,
 };
 pub use search_syntax::{ParsedQuery, parse_search_syntax};
+pub use smart_summary::{
+    DONE_CAP, MAX_SUMMARY_CHARS, parse_done_ids, push_done_id, sanitize_summary,
+    sanitize_summary_with_limit,
+};
 pub use thread::{ThreadRow, thread_key, thread_root, thread_rows};
 
 /// 当前 schema 版本。v3 的表结构冻结（`doc/v03架构设计.md` §8.3），
@@ -114,7 +125,9 @@ pub use thread::{ThreadRow, thread_key, thread_root, thread_rows};
 /// `kb_doc_entities`（外加独立文件里的 `kbvec.vec_chunks` 虚表），
 /// **不 ALTER 任何既有表**，所以回滚就是删表。
 /// v10 是邮件助理的**纯建表**：`ai_mail_scans` / `ai_mail_proposals`，同样不碰既有表。
-pub const SCHEMA_VERSION: u32 = 10;
+/// v11 只重建 `ai_mail_proposals` 的唯一约束（`UNIQUE(message_id, kind)` →
+/// `UNIQUE(message_id, kind, payload_json)`），让同一封邮件可产生多条同类提议。
+pub const SCHEMA_VERSION: u32 = 11;
 
 /// 应用显示名。
 pub const APP_NAME: &str = "MyEmail";
@@ -208,6 +221,14 @@ pub mod settings_key {
     pub const AI_MAIL_ASSISTANT: &str = "ai_mail_assistant";
     /// 邮件助理的生效起点（unix 秒）：只分析这之后收到的邮件，避免回溯历史邮箱。
     pub const AI_MAIL_ASSISTANT_SINCE: &str = "ai_mail_assistant_since";
+    /// 智能分析提示（新邮件总结钩子）总开关：`1` 开启（**默认开启**，缺失按开；
+    /// `0` 关闭）。开启后新到的收件箱未读邮件在正文就绪后合并成一次模型调用并弹系统通知。
+    pub const AI_SMART_SUMMARY: &str = "ai_smart_summary";
+    /// 智能分析提示的生效起点（unix 秒）：只总结这之后（宽限 1 小时）收到的邮件。
+    pub const AI_SMART_SUMMARY_SINCE: &str = "ai_smart_summary_since";
+    /// 已成功总结的邮件 id 列表（JSON 数组 `[i64]`，FIFO 上限 500）；
+    /// **只存 id，不存总结正文**。与 `ai_mail_scans` 分开，避免污染邮件助理。
+    pub const AI_SMART_SUMMARY_DONE: &str = "ai_smart_summary_done";
 
     // ---- 知识库（v0.5）----
     /// 邮件自动入库的容量：只索引最新前 N 封；`0` = 关闭；缺失按默认 200。
