@@ -58,7 +58,7 @@ lettre = { version = "0.11.26", default-features = false, features = [
     "tokio1-rustls-tls",
 ] }
 mail-parser = { version = "0.11.9", features = ["full_encoding"] }
-html2text = "0.17.4"
+html2text = "0.17.5"
 rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 webpki-roots = "1.0.11"
 rustls-native-certs = "0.8.5"
